@@ -38,7 +38,18 @@ from railarc_buddy.gemini_service import (
     normalize_model_name,
     resolve_api_key,
 )
-from railarc_buddy.models import DetectionResult, ExifInfo, GeocodeResult, PhotoMetadata, RenameRecord
+from railarc_buddy.gps_track_service import (
+    DEFAULT_CAMERA_TZ,
+    DEFAULT_MAX_GAP_MINUTES,
+)
+from railarc_buddy.models import (
+    DetectionResult,
+    ExifInfo,
+    GeocodeResult,
+    GpsInterpolationResult,
+    PhotoMetadata,
+    RenameRecord,
+)
 from railarc_buddy.naming import (
     list_jpeg_files,
     normalize_reporting_mark,
@@ -47,7 +58,7 @@ from railarc_buddy.naming import (
 )
 from railarc_buddy.ui.image_viewer import HoverZoomImageViewer
 from railarc_buddy.ui.settings_dialog import SettingsDialog
-from railarc_buddy.ui.workers import GeminiWorker, GeocodeWorker
+from railarc_buddy.ui.workers import CsvGeocodeWorker, GeminiWorker, GeocodeWorker
 
 
 class MainWindow(QMainWindow):
@@ -69,6 +80,15 @@ class MainWindow(QMainWindow):
         )
         self._loupe_diameter: int = int(self._settings.value("viewer/loupe_diameter", 270))
         self._auto_advance: bool = self._settings.value("workflow/auto_advance", True, type=bool)
+        self._gps_csv_enabled: bool = self._settings.value("gps_csv/enabled", False, type=bool)
+        self._gps_csv_path: str = str(self._settings.value("gps_csv/path", "") or "")
+        self._gps_csv_camera_tz: str = (
+            str(self._settings.value("gps_csv/camera_tz", DEFAULT_CAMERA_TZ) or "")
+            or DEFAULT_CAMERA_TZ
+        )
+        self._gps_csv_max_gap_minutes: int = int(
+            self._settings.value("gps_csv/max_gap_minutes", DEFAULT_MAX_GAP_MINUTES)
+        )
 
         # Directory & image state
         self._directory: Path | None = None
@@ -76,6 +96,8 @@ class MainWindow(QMainWindow):
         self._current_index: int = -1
         self._current_exif: ExifInfo = ExifInfo()
         self._current_geocode: GeocodeResult | None = None
+        self._current_gps_coords: tuple[float, float] | None = None
+        self._current_gps_source: str = ""
         self._last_location: tuple[str, str, str] = ("", "", "")
         self._last_date: date | None = None
         self._undo_stack: list[RenameRecord] = []
@@ -462,24 +484,62 @@ class MainWindow(QMainWindow):
             gemini_model=self._gemini_model,
             loupe_diameter=self._loupe_diameter,
             auto_advance=self._auto_advance,
+            gps_csv_enabled=self._gps_csv_enabled,
+            gps_csv_path=self._gps_csv_path,
+            gps_csv_camera_tz=self._gps_csv_camera_tz,
+            gps_csv_max_gap_minutes=self._gps_csv_max_gap_minutes,
             config_file=self._settings.fileName(),
             parent=self,
         )
         if dlg.exec() == SettingsDialog.DialogCode.Accepted:
             vals = dlg.values()
+            prev_gps_cfg = (
+                self._gps_csv_enabled,
+                self._gps_csv_path,
+                self._gps_csv_camera_tz,
+                self._gps_csv_max_gap_minutes,
+            )
+
             self._api_key = str(vals["api_key"])
             self._gemini_model = str(vals["gemini_model"])
+            self._gps_csv_enabled = bool(vals["gps_csv_enabled"])
+            self._gps_csv_path = str(vals["gps_csv_path"])
+            self._gps_csv_camera_tz = str(vals["gps_csv_camera_tz"])
+            self._gps_csv_max_gap_minutes = int(vals["gps_csv_max_gap_minutes"])
             self._loupe_diameter = int(vals["loupe_diameter"])
             self._auto_advance = bool(vals["auto_advance"])
 
             self._settings.setValue("gemini/api_key", self._api_key)
             self._settings.setValue("gemini/model", self._gemini_model)
+            self._settings.setValue("gps_csv/enabled", self._gps_csv_enabled)
+            self._settings.setValue("gps_csv/path", self._gps_csv_path)
+            self._settings.setValue("gps_csv/camera_tz", self._gps_csv_camera_tz)
+            self._settings.setValue("gps_csv/max_gap_minutes", self._gps_csv_max_gap_minutes)
             self._settings.setValue("viewer/loupe_diameter", self._loupe_diameter)
             self._settings.setValue("workflow/auto_advance", self._auto_advance)
             self._settings.sync()
 
             self.viewer.set_loupe_diameter(self._loupe_diameter)
             self.auto_advance_check.setChecked(self._auto_advance)
+
+            new_gps_cfg = (
+                self._gps_csv_enabled,
+                self._gps_csv_path,
+                self._gps_csv_camera_tz,
+                self._gps_csv_max_gap_minutes,
+            )
+            current_path = self.current_image_path()
+            if (
+                new_gps_cfg != prev_gps_cfg
+                and current_path is not None
+                and not self._current_exif.has_gps
+            ):
+                self._start_gps_lookup_for_current_image(
+                    current_path,
+                    parsed_existing=parse_existing_filename(current_path),
+                    allow_sticky_fallback=False,
+                )
+
             self._update_preview()
             self.statusBar().showMessage("Settings saved.", 3000)
 
@@ -594,7 +654,10 @@ class MainWindow(QMainWindow):
         # Extract EXIF synchronously (very fast on local JPEGs)
         self._current_exif = extract_exif_info(image_path)
         self._current_geocode = None
+        self._current_gps_coords = None
+        self._current_gps_source = ""
         self.apply_gps_btn.setEnabled(False)
+        self.gps_status_label.setToolTip("")
 
         meta_bits: list[str] = []
         if w and h:
@@ -606,6 +669,13 @@ class MainWindow(QMainWindow):
         # Check if file is already in RailARC Buddy format
         parsed_existing = parse_existing_filename(image_path)
         self.renamed_badge.setVisible(parsed_existing is not None)
+
+        can_try_csv_gps = (
+            not self._current_exif.has_gps
+            and self._gps_csv_enabled
+            and bool(self._gps_csv_path.strip())
+            and self._current_exif.photo_datetime is not None
+        )
 
         self._updating_fields = True
         try:
@@ -627,8 +697,8 @@ class MainWindow(QMainWindow):
                 self.city_edit.setText(parsed_existing.city)
                 self.state_edit.setText(parsed_existing.state)
                 self.country_edit.setText(parsed_existing.country)
-            elif self._current_exif.has_gps:
-                # Clear while async reverse geocoder resolves, unless user edits first
+            elif self._current_exif.has_gps or can_try_csv_gps:
+                # Clear while async reverse geocoder (EXIF or CSV) resolves, unless user edits first
                 self.city_edit.clear()
                 self.state_edit.clear()
                 self.country_edit.clear()
@@ -667,20 +737,58 @@ class MainWindow(QMainWindow):
         finally:
             self._updating_fields = False
 
-        # Trigger background reverse geocoding if GPS is present
-        if self._current_exif.has_gps:
-            lat = self._current_exif.latitude
-            lon = self._current_exif.longitude
-            assert lat is not None and lon is not None
-            self.gps_status_label.setText(f"GPS: {lat:.4f}, {lon:.4f} (looking up...)")
-            self._start_geocode_worker(image_path, lat, lon, auto_fill=(parsed_existing is None))
-        else:
-            self.gps_status_label.setText("No GPS coordinates in EXIF")
+        # Trigger background reverse geocoding (EXIF GPS first, optional CSV track fallback)
+        self._start_gps_lookup_for_current_image(
+            image_path,
+            parsed_existing=parsed_existing,
+            allow_sticky_fallback=(parsed_existing is None),
+        )
 
         self._refresh_ui_state()
         self._update_preview()
         self.mark_edit.setFocus()
         self.mark_edit.selectAll()
+
+    def _start_gps_lookup_for_current_image(
+        self,
+        image_path: Path,
+        *,
+        parsed_existing: PhotoMetadata | None,
+        allow_sticky_fallback: bool,
+    ) -> None:
+        self._current_geocode = None
+        self._current_gps_coords = None
+        self._current_gps_source = ""
+        self.apply_gps_btn.setEnabled(False)
+        self.gps_status_label.setToolTip("")
+
+        if self._current_exif.has_gps:
+            lat = self._current_exif.latitude
+            lon = self._current_exif.longitude
+            assert lat is not None and lon is not None
+            self._current_gps_coords = (lat, lon)
+            self._current_gps_source = "EXIF"
+            self.apply_gps_btn.setText("Use EXIF GPS")
+            self.gps_status_label.setText(f"EXIF GPS: {lat:.4f}, {lon:.4f} (looking up...)")
+            self._start_geocode_worker(image_path, lat, lon, auto_fill=(parsed_existing is None))
+            return
+
+        if self._gps_csv_enabled and self._gps_csv_path.strip():
+            if self._current_exif.photo_datetime is not None:
+                self.apply_gps_btn.setText("Use CSV GPS")
+                self.gps_status_label.setText("No EXIF GPS — interpolating from CSV...")
+                self._start_csv_geocode_worker(
+                    image_path,
+                    auto_fill=(parsed_existing is None),
+                    allow_sticky_fallback=allow_sticky_fallback,
+                )
+            else:
+                self.apply_gps_btn.setText("Use EXIF GPS")
+                self.gps_status_label.setText("No GPS or timestamp in EXIF (CSV skipped)")
+            return
+
+        self.apply_gps_btn.setText("Use EXIF GPS")
+        self.gps_status_label.setText("No GPS coordinates in EXIF")
 
     # ------------------------------------------------------------------
     # Background Workers (Reverse Geocode & Gemini)
@@ -711,6 +819,74 @@ class MainWindow(QMainWindow):
         self._register_worker(worker)
         worker.start()
 
+    def _start_csv_geocode_worker(
+        self,
+        image_path: Path,
+        *,
+        auto_fill: bool,
+        allow_sticky_fallback: bool,
+    ) -> None:
+        photo_dt = self._current_exif.photo_datetime
+        if photo_dt is None:
+            return
+        self._request_counter += 1
+        req_id = self._request_counter
+        self._active_geocode_request_id = req_id
+
+        worker = CsvGeocodeWorker(
+            req_id,
+            image_path,
+            Path(self._gps_csv_path),
+            photo_dt,
+            camera_tz=self._gps_csv_camera_tz,
+            max_gap_minutes=self._gps_csv_max_gap_minutes,
+            parent=self,
+        )
+        worker.finished_csv_geocode.connect(
+            lambda rid, path, interp, res: self._on_csv_geocode_finished(
+                rid,
+                path,
+                interp,
+                res,
+                auto_fill,
+                allow_sticky_fallback,
+            )
+        )
+        worker.failed_csv_geocode.connect(
+            lambda rid, path, err: self._on_csv_geocode_failed(
+                rid,
+                path,
+                err,
+                allow_sticky_fallback,
+            )
+        )
+        self._register_worker(worker)
+        worker.start()
+
+    def _location_fields_empty(self) -> bool:
+        return not (
+            self.city_edit.text().strip()
+            or self.state_edit.text().strip()
+            or self.country_edit.text().strip()
+        )
+
+    def _apply_sticky_location_if_empty(self) -> bool:
+        if (
+            self.sticky_location_check.isChecked()
+            and any(self._last_location)
+            and self._location_fields_empty()
+        ):
+            self._updating_fields = True
+            try:
+                self.city_edit.setText(self._last_location[0])
+                self.state_edit.setText(self._last_location[1])
+                self.country_edit.setText(self._last_location[2])
+            finally:
+                self._updating_fields = False
+            self._update_preview()
+            return True
+        return False
+
     def _on_geocode_finished(
         self,
         request_id: int,
@@ -729,20 +905,70 @@ class MainWindow(QMainWindow):
         coords = f"{lat:.4f}, {lon:.4f}" if lat is not None and lon is not None else ""
 
         if result is None:
-            self.gps_status_label.setText(f"GPS: {coords} (no match)")
+            self.gps_status_label.setText(f"EXIF GPS: {coords} (no match)")
             self.apply_gps_btn.setEnabled(False)
             return
 
         loc_summary = ", ".join(p for p in (result.city, result.state, result.country) if p)
-        self.gps_status_label.setText(f"GPS: {coords} → {loc_summary}")
+        self.gps_status_label.setText(f"EXIF GPS: {coords} → {loc_summary}")
+        self.apply_gps_btn.setText("Use EXIF GPS")
         self.apply_gps_btn.setEnabled(True)
 
         # Populate only if fields are still empty so we don't clobber manual edits
-        if auto_fill and not (
-            self.city_edit.text().strip()
-            or self.state_edit.text().strip()
-            or self.country_edit.text().strip()
-        ):
+        if auto_fill and self._location_fields_empty():
+            self._apply_cached_geocode()
+
+    def _on_csv_geocode_finished(
+        self,
+        request_id: int,
+        image_path: Path,
+        interp: GpsInterpolationResult | None,
+        result: GeocodeResult | None,
+        auto_fill: bool,
+        allow_sticky_fallback: bool,
+    ) -> None:
+        if request_id != self._active_geocode_request_id:
+            return
+        if self.current_image_path() != image_path:
+            return
+
+        if interp is None:
+            self._current_geocode = None
+            self._current_gps_coords = None
+            self._current_gps_source = ""
+            self.apply_gps_btn.setEnabled(False)
+            if allow_sticky_fallback and self._apply_sticky_location_if_empty():
+                self.gps_status_label.setText("No EXIF GPS (no CSV match; carried over)")
+            else:
+                self.gps_status_label.setText("No EXIF GPS (no match in CSV track)")
+            return
+
+        self._current_gps_coords = (interp.latitude, interp.longitude)
+        self._current_gps_source = "CSV"
+        self._current_geocode = result
+        coords = f"{interp.latitude:.4f}, {interp.longitude:.4f}"
+
+        if interp.exact_match:
+            self.gps_status_label.setToolTip("Exact timestamp match in CSV track log.")
+        else:
+            gap_min = interp.gap_seconds / 60.0
+            delta_min = interp.delta_seconds / 60.0
+            self.gps_status_label.setToolTip(
+                f"Interpolated from CSV track (bracketing gap: {gap_min:.1f} min, "
+                f"nearest point: {delta_min:.1f} min away)."
+            )
+
+        if result is None:
+            self.gps_status_label.setText(f"CSV GPS: {coords} (no city match)")
+            self.apply_gps_btn.setEnabled(False)
+            return
+
+        loc_summary = ", ".join(p for p in (result.city, result.state, result.country) if p)
+        self.gps_status_label.setText(f"CSV GPS: {coords} → {loc_summary}")
+        self.apply_gps_btn.setText("Use CSV GPS")
+        self.apply_gps_btn.setEnabled(True)
+
+        if auto_fill and self._location_fields_empty():
             self._apply_cached_geocode()
 
     def _on_geocode_failed(self, request_id: int, image_path: Path, error: str) -> None:
@@ -751,6 +977,21 @@ class MainWindow(QMainWindow):
         if self.current_image_path() != image_path:
             return
         self.gps_status_label.setText(f"GPS lookup failed: {error}")
+
+    def _on_csv_geocode_failed(
+        self,
+        request_id: int,
+        image_path: Path,
+        error: str,
+        allow_sticky_fallback: bool,
+    ) -> None:
+        if request_id != self._active_geocode_request_id:
+            return
+        if self.current_image_path() != image_path:
+            return
+        if allow_sticky_fallback:
+            self._apply_sticky_location_if_empty()
+        self.gps_status_label.setText(f"CSV GPS lookup failed: {error}")
 
     def _apply_cached_geocode(self) -> None:
         if self._current_geocode is None:

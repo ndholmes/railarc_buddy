@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
@@ -12,11 +13,13 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QDialogButtonBox,
+    QFileDialog,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPushButton,
     QSpinBox,
     QVBoxLayout,
@@ -28,10 +31,16 @@ from railarc_buddy.gemini_service import (
     DEFAULT_GEMINI_MODEL,
     normalize_model_name,
 )
+from railarc_buddy.gps_track_service import (
+    AVAILABLE_CAMERA_TIMEZONES,
+    DEFAULT_CAMERA_TZ,
+    DEFAULT_MAX_GAP_MINUTES,
+    parse_camera_timezone,
+)
 
 
 class SettingsDialog(QDialog):
-    """Configure Gemini API settings, viewer loupe size, and workflow options."""
+    """Configure Gemini API settings, CSV GPS fallback, viewer loupe size, and workflow options."""
 
     def __init__(
         self,
@@ -40,12 +49,16 @@ class SettingsDialog(QDialog):
         gemini_model: str,
         loupe_diameter: int,
         auto_advance: bool,
+        gps_csv_enabled: bool = False,
+        gps_csv_path: str = "",
+        gps_csv_camera_tz: str = DEFAULT_CAMERA_TZ,
+        gps_csv_max_gap_minutes: int = DEFAULT_MAX_GAP_MINUTES,
         config_file: str = "",
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("RailARC Buddy Settings")
-        self.setMinimumWidth(460)
+        self.setMinimumWidth(520)
 
         root = QVBoxLayout(self)
 
@@ -87,6 +100,60 @@ class SettingsDialog(QDialog):
 
         root.addWidget(gemini_group)
 
+        # --- GPS Track CSV Fallback group ---
+        gps_group = QGroupBox("GPS Track CSV Fallback")
+        gps_form = QFormLayout(gps_group)
+
+        self.gps_csv_enabled_check = QCheckBox(
+            "Interpolate GPS from CSV when photo EXIF has no GPS"
+        )
+        self.gps_csv_enabled_check.setChecked(gps_csv_enabled)
+        gps_form.addRow("", self.gps_csv_enabled_check)
+
+        csv_row = QHBoxLayout()
+        self.gps_csv_path_edit = QLineEdit(gps_csv_path)
+        self.gps_csv_path_edit.setPlaceholderText("Path to headerless CSV (timestamp, lat, lon, ...)")
+        self.gps_csv_path_edit.setClearButtonEnabled(True)
+        self._browse_csv_btn = QPushButton("Browse...")
+        self._browse_csv_btn.clicked.connect(self._browse_gps_csv)
+        csv_row.addWidget(self.gps_csv_path_edit, 1)
+        csv_row.addWidget(self._browse_csv_btn)
+        gps_form.addRow("CSV File:", csv_row)
+
+        csv_hint = QLabel(
+            "Headerless CSV with Unix timestamp (UTC seconds), latitude, longitude in the first 3 columns."
+        )
+        csv_hint.setStyleSheet("color: #6b7280; font-size: 11px;")
+        csv_hint.setWordWrap(True)
+        gps_form.addRow("", csv_hint)
+
+        self.gps_csv_tz_combo = QComboBox()
+        self.gps_csv_tz_combo.setEditable(True)
+        tz_choices = list(AVAILABLE_CAMERA_TIMEZONES)
+        resolved_tz = (gps_csv_camera_tz or "").strip() or DEFAULT_CAMERA_TZ
+        if resolved_tz not in tz_choices:
+            tz_choices.insert(0, resolved_tz)
+        self.gps_csv_tz_combo.addItems(tz_choices)
+        self.gps_csv_tz_combo.setCurrentText(resolved_tz)
+        self.gps_csv_tz_combo.setToolTip(
+            "Timezone assumed for camera EXIF timestamps when the photo has no EXIF OffsetTimeOriginal tag. "
+            "Use 'Local', 'UTC', an offset like '-06:00', or an IANA zone like 'America/Chicago'."
+        )
+        gps_form.addRow("Camera Timezone:", self.gps_csv_tz_combo)
+
+        self.gps_csv_max_gap_spin = QSpinBox()
+        self.gps_csv_max_gap_spin.setRange(0, 10080)
+        self.gps_csv_max_gap_spin.setSingleStep(15)
+        self.gps_csv_max_gap_spin.setSuffix(" min")
+        self.gps_csv_max_gap_spin.setSpecialValueText("No limit")
+        self.gps_csv_max_gap_spin.setValue(max(0, int(gps_csv_max_gap_minutes)))
+        self.gps_csv_max_gap_spin.setToolTip(
+            "Maximum time gap between bracketing CSV points allowed for interpolation (0 = no limit)."
+        )
+        gps_form.addRow("Max Track Gap:", self.gps_csv_max_gap_spin)
+
+        root.addWidget(gps_group)
+
         # --- Viewer & workflow group ---
         naming_group = QGroupBox("Viewer & Workflow")
         naming_form = QFormLayout(naming_group)
@@ -124,10 +191,37 @@ class SettingsDialog(QDialog):
         )
         self._toggle_key_btn.setText("Hide" if checked else "Show")
 
+    def _browse_gps_csv(self) -> None:
+        current = self.gps_csv_path_edit.text().strip()
+        start_dir = str(Path(current).parent) if current else str(Path.home())
+        chosen, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select GPS Track CSV File",
+            start_dir,
+            "CSV Files (*.csv);;All Files (*)",
+        )
+        if chosen:
+            self.gps_csv_path_edit.setText(chosen)
+            self.gps_csv_enabled_check.setChecked(True)
+
+    def accept(self) -> None:
+        tz_text = self.gps_csv_tz_combo.currentText().strip() or DEFAULT_CAMERA_TZ
+        try:
+            parse_camera_timezone(tz_text)
+        except ValueError as exc:
+            QMessageBox.warning(self, "Invalid Camera Timezone", str(exc))
+            self.gps_csv_tz_combo.setFocus()
+            return
+        super().accept()
+
     def values(self) -> dict[str, object]:
         return {
             "api_key": self.api_key_edit.text().strip(),
             "gemini_model": self.model_combo.currentText().strip() or DEFAULT_GEMINI_MODEL,
+            "gps_csv_enabled": self.gps_csv_enabled_check.isChecked(),
+            "gps_csv_path": self.gps_csv_path_edit.text().strip(),
+            "gps_csv_camera_tz": self.gps_csv_tz_combo.currentText().strip() or DEFAULT_CAMERA_TZ,
+            "gps_csv_max_gap_minutes": self.gps_csv_max_gap_spin.value(),
             "loupe_diameter": self.loupe_size_spin.value(),
             "auto_advance": self.auto_advance_check.isChecked(),
         }

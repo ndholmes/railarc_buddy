@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 
@@ -26,6 +26,7 @@ class ExifInfo:
     """Extracted EXIF date, GPS, and camera metadata from a JPEG."""
 
     photo_date: date | None = None
+    photo_datetime: datetime | None = None
     date_source: str = ""
     latitude: float | None = None
     longitude: float | None = None
@@ -34,6 +35,17 @@ class ExifInfo:
     @property
     def has_gps(self) -> bool:
         return self.latitude is not None and self.longitude is not None
+
+
+@dataclass
+class GpsInterpolationResult:
+    """GPS coordinates interpolated from a CSV timestamp/location log."""
+
+    latitude: float
+    longitude: float
+    exact_match: bool = False
+    gap_seconds: float = 0.0
+    delta_seconds: float = 0.0
 
 
 @dataclass
