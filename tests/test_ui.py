@@ -17,6 +17,7 @@ from PySide6.QtWidgets import QApplication
 
 from railarc_buddy.config import open_settings
 from railarc_buddy.gps_track_service import clear_track_cache
+from railarc_buddy.models import DetectionResult
 from railarc_buddy.ui.main_window import MainWindow
 from railarc_buddy.ui.settings_dialog import SettingsDialog
 
@@ -503,6 +504,72 @@ def test_use_exif_date_button_restores_exact_exif_date(qapp, tmp_path: Path) -> 
         assert win.date_edit.isEnabled()
         assert win.date_edit.date() == QDate(2021, 10, 7)
         assert win.preview_label.text() == "BNSF-1234-[7-Oct-2021]-000.jpg"
+    finally:
+        win.close()
+        clear_track_cache()
+
+
+def test_auto_gemini_checkbox_detects_only_unrenamed_photos(
+    qapp,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    photos_dir = tmp_path / "photos"
+    photos_dir.mkdir()
+    p_renamed = photos_dir / "UP-1989-Omaha_NE-[7-Oct-2021]-000.jpg"
+    p_unrenamed_1 = photos_dir / "IMG_001.jpg"
+    p_unrenamed_2 = photos_dir / "IMG_002.jpg"
+    _make_sample_jpeg(p_renamed, "2021:10:07 09:00:00")
+    _make_sample_jpeg(p_unrenamed_1, "2021:10:07 09:05:00")
+    _make_sample_jpeg(p_unrenamed_2, "2021:10:07 09:10:00")
+
+    called_paths: list[Path] = []
+
+    def _fake_detect(image_path: Path, *, api_key: str = "", model: str = "") -> DetectionResult:
+        called_paths.append(image_path)
+        return DetectionResult(
+            reporting_mark="BNSF",
+            car_number="4321" if image_path.name == "IMG_001.jpg" else "9876",
+            confidence="high",
+            notes="Clear stencil",
+        )
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr("railarc_buddy.ui.workers.detect_reporting_marks", _fake_detect)
+
+    win = MainWindow(initial_dir=photos_dir, config_path=tmp_path / "test.conf")
+    try:
+        # Defaults to unchecked and does not auto-send on startup
+        assert not win.auto_gemini_check.isChecked()
+        assert win.filename_label.text() == "IMG_001.jpg"
+        assert called_paths == []
+
+        # Checking the box triggers auto-detection on current unrenamed empty photo
+        win.auto_gemini_check.setChecked(True)
+        _wait_for_workers(qapp, win)
+        assert called_paths == [p_unrenamed_1]
+        assert win.mark_edit.text() == "BNSF"
+        assert win.number_edit.text() == "4321"
+
+        # Stepping to next unrenamed photo automatically runs Gemini
+        win.go_next()
+        _wait_for_workers(qapp, win)
+        assert called_paths == [p_unrenamed_1, p_unrenamed_2]
+        assert win.mark_edit.text() == "BNSF"
+        assert win.number_edit.text() == "9876"
+
+        # Stepping forward to the already-renamed photo (UP-... sorts after IMG_...) does NOT send it
+        win.go_next()
+        _wait_for_workers(qapp, win)
+        assert win.filename_label.text() == p_renamed.name
+        assert p_renamed not in called_paths
+        assert win.mark_edit.text() == "UP"
+        assert win.number_edit.text() == "1989"
+
+        # Manual Detect button click still works cleanly
+        win.detect_btn.click()
+        _wait_for_workers(qapp, win)
+        assert p_renamed in called_paths
     finally:
         win.close()
         clear_track_cache()

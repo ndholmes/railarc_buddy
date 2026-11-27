@@ -297,6 +297,15 @@ class MainWindow(QMainWindow):
         detect_row.addWidget(self.detect_btn)
         equip_form.addRow("", detect_row)
 
+        self.auto_gemini_check = QCheckBox("Auto-detect unrenamed photos with Gemini")
+        self.auto_gemini_check.setChecked(False)
+        self.auto_gemini_check.setToolTip(
+            "Automatically send unrenamed photos to Gemini when loaded. "
+            "Already-renamed photos are skipped."
+        )
+        self.auto_gemini_check.toggled.connect(self._on_auto_gemini_toggled)
+        equip_form.addRow("", self.auto_gemini_check)
+
         self.gemini_status_label = QLabel("")
         self.gemini_status_label.setWordWrap(True)
         self.gemini_status_label.setStyleSheet("color: #6b7280; font-size: 11px;")
@@ -832,6 +841,12 @@ class MainWindow(QMainWindow):
             allow_sticky_fallback=(parsed_existing is None and not location_locked),
         )
 
+        # Invalidate any prior in-flight Gemini request, then auto-detect if enabled & unrenamed
+        self._request_counter += 1
+        self._active_gemini_request_id = self._request_counter
+        if self.auto_gemini_check.isChecked() and parsed_existing is None:
+            self.run_gemini_detection(interactive=False)
+
         self._refresh_ui_state()
         self._update_preview()
         self.mark_edit.setFocus()
@@ -1101,18 +1116,24 @@ class MainWindow(QMainWindow):
             self._updating_fields = False
         self._update_preview()
 
-    def run_gemini_detection(self) -> None:
+    def run_gemini_detection(self, _checked: bool = False, *, interactive: bool = True) -> None:
         image_path = self.current_image_path()
         if image_path is None:
             return
 
         if not resolve_api_key(self._api_key):
-            QMessageBox.information(
-                self,
-                "Gemini API Key Needed",
-                "Set the GEMINI_API_KEY environment variable or enter your key in "
-                "File → Settings to use automatic reporting-mark detection.",
-            )
+            if interactive:
+                QMessageBox.information(
+                    self,
+                    "Gemini API Key Needed",
+                    "Set the GEMINI_API_KEY environment variable or enter your key in "
+                    "File → Settings to use automatic reporting-mark detection.",
+                )
+            else:
+                self.gemini_status_label.setStyleSheet("color: #d97706; font-size: 11px;")
+                self.gemini_status_label.setText(
+                    "Auto-detect skipped: set GEMINI_API_KEY or configure in Settings."
+                )
             return
 
         self._request_counter += 1
@@ -1124,6 +1145,7 @@ class MainWindow(QMainWindow):
         self.gemini_status_label.setStyleSheet("color: #60a5fa; font-size: 11px;")
         self.gemini_status_label.setText(f"Sending image to {self._gemini_model}...")
 
+        auto_triggered = not interactive
         worker = GeminiWorker(
             req_id,
             image_path,
@@ -1131,7 +1153,14 @@ class MainWindow(QMainWindow):
             model=self._gemini_model,
             parent=self,
         )
-        worker.finished_detect.connect(self._on_gemini_finished)
+        worker.finished_detect.connect(
+            lambda rid, path, res: self._on_gemini_finished(
+                rid,
+                path,
+                res,
+                auto_triggered=auto_triggered,
+            )
+        )
         worker.failed_detect.connect(self._on_gemini_failed)
         self._register_worker(worker)
         worker.start()
@@ -1141,6 +1170,8 @@ class MainWindow(QMainWindow):
         request_id: int,
         image_path: Path,
         result: DetectionResult,
+        *,
+        auto_triggered: bool = False,
     ) -> None:
         if request_id != self._active_gemini_request_id:
             return
@@ -1152,9 +1183,13 @@ class MainWindow(QMainWindow):
 
         self._updating_fields = True
         try:
-            if result.reporting_mark:
+            if result.reporting_mark and (
+                not auto_triggered or not self.mark_edit.text().strip()
+            ):
                 self.mark_edit.setText(result.reporting_mark)
-            if result.car_number:
+            if result.car_number and (
+                not auto_triggered or not self.number_edit.text().strip()
+            ):
                 self.number_edit.setText(result.car_number)
         finally:
             self._updating_fields = False
@@ -1198,6 +1233,20 @@ class MainWindow(QMainWindow):
 
     def _on_auto_advance_toggled(self, checked: bool) -> None:
         self._auto_advance = checked
+
+    def _on_auto_gemini_toggled(self, checked: bool) -> None:
+        if not checked:
+            return
+        current_path = self.current_image_path()
+        if current_path is None:
+            return
+        if (
+            parse_existing_filename(current_path) is None
+            and self.detect_btn.isEnabled()
+            and not self.mark_edit.text().strip()
+            and not self.number_edit.text().strip()
+        ):
+            self.run_gemini_detection(interactive=False)
 
     def _on_lock_location_toggled(self, checked: bool) -> None:
         self.sticky_location_check.setEnabled(not checked)
