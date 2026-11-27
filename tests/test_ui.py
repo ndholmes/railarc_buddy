@@ -73,7 +73,7 @@ def test_main_window_load_rename_advance_and_undo(qapp, tmp_path: Path) -> None:
     try:
         assert win.counter_label.text() == "1 / 2"
         assert win.filename_label.text() == "IMG_001.JPEG"
-        assert win.include_date_check.isChecked()
+        assert win.date_precision_combo.currentData() == "day"
         assert win.date_edit.date().year() == 2021
         assert win.date_edit.date().month() == 10
         assert win.date_edit.date().day() == 7
@@ -297,7 +297,7 @@ def test_lock_location_preserves_fields_and_shows_resolved_gps(
     win = MainWindow(initial_dir=photos_dir, config_path=conf_file)
     try:
         _wait_for_workers(qapp, win)
-        assert not win.location_locked_warning.isVisibleTo(win)
+        assert win.lock_location_check.styleSheet() == ""
 
         win.city_edit.setText("Cheyenne")
         win.state_edit.setText("WY")
@@ -305,15 +305,14 @@ def test_lock_location_preserves_fields_and_shows_resolved_gps(
         win.lock_location_check.setChecked(True)
 
         assert not win.sticky_location_check.isEnabled()
-        assert win.location_locked_warning.isVisibleTo(win)
-        assert "Location locked" in win.location_locked_warning.text()
+        assert "#dc2626" in win.lock_location_check.styleSheet()
 
         # Navigate to photo 2 (has EXIF GPS): shows resolved Omaha, NE, keeps Cheyenne, WY
         win.go_next()
         _wait_for_workers(qapp, win)
         assert win.gps_status_label.text().startswith("EXIF GPS:")
         assert "Omaha" in win.gps_status_label.text()
-        assert win.location_locked_warning.isVisibleTo(win)
+        assert "#dc2626" in win.lock_location_check.styleSheet()
         assert win.city_edit.text() == "Cheyenne"
         assert win.state_edit.text() == "WY"
         assert win.country_edit.text() == "US"
@@ -323,15 +322,15 @@ def test_lock_location_preserves_fields_and_shows_resolved_gps(
         _wait_for_workers(qapp, win)
         assert win.gps_status_label.text().startswith("CSV GPS:")
         assert "IA" in win.gps_status_label.text()
-        assert win.location_locked_warning.isVisibleTo(win)
+        assert "#dc2626" in win.lock_location_check.styleSheet()
         assert win.city_edit.text() == "Cheyenne"
         assert win.state_edit.text() == "WY"
         assert win.country_edit.text() == "US"
 
-        # Unchecking hides the warning and resumes normal GPS auto-fill on subsequent photos
+        # Unchecking clears the warning style and resumes normal GPS auto-fill on subsequent photos
         win.lock_location_check.setChecked(False)
         assert win.sticky_location_check.isEnabled()
-        assert not win.location_locked_warning.isVisibleTo(win)
+        assert win.lock_location_check.styleSheet() == ""
         assert win.city_edit.text() == "Cheyenne"
 
         win.go_previous()
@@ -395,20 +394,35 @@ def test_inexact_month_year_and_year_only_dates(qapp, tmp_path: Path) -> None:
 
     win = MainWindow(initial_dir=photos_dir, config_path=tmp_path / "test.conf")
     try:
+        # Undated slide scan defaults to Unknown ([unknown])
+        assert win.date_precision_combo.currentData() == "unknown"
+        assert not win.date_edit.isEnabled()
+
         win.mark_edit.setText("DRGW")
         win.number_edit.setText("5371")
         win.city_edit.setText("Pueblo")
         win.state_edit.setText("CO")
         win.country_edit.setText("US")
+        assert win.preview_label.text() == "DRGW-5371-Pueblo_CO-[unknown]-000.jpg"
 
-        # Enable date and switch to Month & Year -> [Aug-1987]
-        win.include_date_check.setChecked(True)
-        win.date_edit.setDate(QDate(1987, 8, 15))
+        # Switch to Month & Year -> switches to free-type line edit and allows typing directly
         month_idx = win.date_precision_combo.findData("month")
         win.date_precision_combo.setCurrentIndex(month_idx)
+        assert win.date_input_stack.currentWidget() is win.inexact_date_edit
+        assert win.inexact_date_edit.isEnabled()
+        assert win.inexact_date_edit.selectedText() == win.inexact_date_edit.text()
 
-        assert win.date_edit.displayFormat() == "MMM-yyyy"
+        # Type naturally in flexible formats (e.g. "aug 1987" or "8/1987")
+        win.inexact_date_edit.setText("aug 1987")
         assert win.preview_label.text() == "DRGW-5371-Pueblo_CO-[Aug-1987]-000.jpg"
+        assert win.rename_btn.isEnabled()
+
+        # Partial/invalid input disables rename cleanly until valid
+        win.inexact_date_edit.setText("au")
+        assert not win.rename_btn.isEnabled()
+        win.inexact_date_edit.setText("8/1987")
+        assert win.preview_label.text() == "DRGW-5371-Pueblo_CO-[Aug-1987]-000.jpg"
+        assert win.rename_btn.isEnabled()
 
         # Rename photo 1 and auto-advance to photo 2 -> carries over Month & Year precision
         win.auto_advance_check.setChecked(True)
@@ -417,25 +431,78 @@ def test_inexact_month_year_and_year_only_dates(qapp, tmp_path: Path) -> None:
         assert renamed1.exists()
 
         assert win.filename_label.text() == "SCAN_002.jpg"
-        assert win.include_date_check.isChecked()
         assert win.date_precision_combo.currentData() == "month"
+        assert win.inexact_date_edit.text() == "Aug-1987"
         assert win.date_edit.date().year() == 1987
         assert win.date_edit.date().month() == 8
 
-        # Switch photo 2 to Year only -> [1987]
+        # Switch photo 2 to Year only -> free-type year line edit -> [1987]
         year_idx = win.date_precision_combo.findData("year")
         win.date_precision_combo.setCurrentIndex(year_idx)
-        assert win.date_edit.displayFormat() == "yyyy"
+        assert win.date_input_stack.currentWidget() is win.inexact_date_edit
+        assert win.inexact_date_edit.text() == "1987"
         win.mark_edit.setText("DRGW")
         win.number_edit.setText("5372")
         assert win.preview_label.text() == "DRGW-5372-Pueblo_CO-[1987]-000.jpg"
+
+        # Switch photo 2 to Unknown -> [unknown] and disables date_edit
+        unknown_idx = win.date_precision_combo.findData("unknown")
+        win.date_precision_combo.setCurrentIndex(unknown_idx)
+        assert not win.date_edit.isEnabled()
+        assert win.preview_label.text() == "DRGW-5372-Pueblo_CO-[unknown]-000.jpg"
+
+        # Rename photo 2 with [unknown], then navigate back & forward to verify round-trip
+        win.auto_advance_check.setChecked(False)
+        win.rename_current_image()
+        renamed2 = photos_dir / "DRGW-5372-Pueblo_CO-[unknown]-000.jpg"
+        assert renamed2.exists()
 
         # Go back to renamed photo 1 -> parses [Aug-1987] with month precision
         win.go_previous()
         assert win.renamed_badge.isVisibleTo(win)
         assert win.date_precision_combo.currentData() == "month"
+        assert win.date_input_stack.currentWidget() is win.inexact_date_edit
+        assert win.inexact_date_edit.text() == "Aug-1987"
         assert win.date_edit.date().year() == 1987
         assert win.date_edit.date().month() == 8
+
+        # Forward to photo 2 -> parses [unknown] with unknown precision
+        win.go_next()
+        assert win.renamed_badge.isVisibleTo(win)
+        assert win.date_precision_combo.currentData() == "unknown"
+        assert not win.date_edit.isEnabled()
+        assert not win.apply_exif_date_btn.isEnabled()
+    finally:
+        win.close()
+        clear_track_cache()
+
+
+def test_use_exif_date_button_restores_exact_exif_date(qapp, tmp_path: Path) -> None:
+    photo = tmp_path / "IMG_100.jpg"
+    _make_sample_jpeg(photo, "2021:10:07 14:23:05")
+
+    win = MainWindow(initial_dir=tmp_path, config_path=tmp_path / "test.conf")
+    try:
+        assert win.apply_exif_date_btn.isEnabled()
+        assert "7-Oct-2021" in win.date_status_label.text()
+        assert win.date_precision_combo.currentData() == "day"
+        assert win.date_edit.date() == QDate(2021, 10, 7)
+
+        win.mark_edit.setText("BNSF")
+        win.number_edit.setText("1234")
+
+        # User accidentally changes precision and date
+        win.date_precision_combo.setCurrentIndex(win.date_precision_combo.findData("month"))
+        win.inexact_date_edit.setText("Aug-1987")
+        assert win.preview_label.text() == "BNSF-1234-[Aug-1987]-000.jpg"
+
+        # Clicking "Use EXIF Date" restores exact EXIF date & switches back to Exact mode
+        win.apply_exif_date_btn.click()
+        assert win.date_precision_combo.currentData() == "day"
+        assert win.date_input_stack.currentWidget() is win.date_edit
+        assert win.date_edit.isEnabled()
+        assert win.date_edit.date() == QDate(2021, 10, 7)
+        assert win.preview_label.text() == "BNSF-1234-[7-Oct-2021]-000.jpg"
     finally:
         win.close()
         clear_track_cache()

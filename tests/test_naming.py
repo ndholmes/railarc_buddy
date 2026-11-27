@@ -13,6 +13,7 @@ from railarc_buddy.naming import (
     list_jpeg_files,
     normalize_reporting_mark,
     parse_existing_filename,
+    parse_inexact_date,
     resolve_target_path,
 )
 
@@ -23,6 +24,7 @@ def test_format_date_token_no_leading_zero() -> None:
     assert format_date_token(date(2024, 12, 1)) == "[1-Dec-2024]"
     assert format_date_token(date(1987, 8, 1), "month") == "[Aug-1987]"
     assert format_date_token(date(1987, 1, 1), "year") == "[1987]"
+    assert format_date_token(None, "unknown") == "[unknown]"
 
 
 def test_inexact_date_build_and_parse_round_trip() -> None:
@@ -57,6 +59,39 @@ def test_inexact_date_build_and_parse_round_trip() -> None:
     assert parsed_year is not None
     assert parsed_year.photo_date == date(1987, 1, 1)
     assert parsed_year.date_precision == "year"
+
+    meta_unknown = PhotoMetadata(
+        reporting_mark="DRGW",
+        car_number="5371",
+        city="Pueblo",
+        state="CO",
+        country="US",
+        photo_date=None,
+        date_precision="unknown",
+    )
+    assert build_base_stem(meta_unknown) == "DRGW-5371-Pueblo_CO-[unknown]"
+
+    parsed_unknown = parse_existing_filename(Path("DRGW-5371-Pueblo_CO-[unknown]-000.jpg"))
+    assert parsed_unknown is not None
+    assert parsed_unknown.photo_date is None
+    assert parsed_unknown.date_precision == "unknown"
+
+
+def test_parse_inexact_date_flexible_inputs() -> None:
+    assert parse_inexact_date("Aug-1987", "month") == date(1987, 8, 1)
+    assert parse_inexact_date("aug 1987", "month") == date(1987, 8, 1)
+    assert parse_inexact_date("August 1987", "month") == date(1987, 8, 1)
+    assert parse_inexact_date("Aug1987", "month") == date(1987, 8, 1)
+    assert parse_inexact_date("8/1987", "month") == date(1987, 8, 1)
+    assert parse_inexact_date("08-1987", "month") == date(1987, 8, 1)
+    assert parse_inexact_date("1987-08", "month") == date(1987, 8, 1)
+    assert parse_inexact_date("1987 Sept", "month") == date(1987, 9, 1)
+    assert parse_inexact_date("not-a-date", "month") is None
+    assert parse_inexact_date("13/1987", "month") is None
+
+    assert parse_inexact_date("1987", "year") == date(1987, 1, 1)
+    assert parse_inexact_date("87", "year") is None
+    assert parse_inexact_date("Aug-1987", "year") is None
 
 
 def test_exact_target_format_example(tmp_path: Path) -> None:

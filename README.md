@@ -10,7 +10,7 @@ Cross-platform (Windows & Linux) PySide6 desktop application for renaming railro
   BNSF-1234-Omaha_NE-[7-Oct-2021]-000.jpg
   ```
   - Accepts `.jpg` and `.jpeg` input files with any capitalization; always outputs lowercase `.jpg`.
-  - Supports exact dates (`[7-Oct-2021]`) as well as inexact dates with month and year (`[Aug-1987]`) or year only (`[1987]`).
+  - Supports exact dates (`[7-Oct-2021]`) as well as inexact dates with month and year (`[Aug-1987]`), year only (`[1987]`), or unknown (`[unknown]`).
   - Automatically increments the 3-digit sequence suffix (`-000`, `-001`, `-002`, ...) when collisions occur in the directory.
   - For the US and Canada, uses the 2-letter state or province abbreviation only (e.g., `Omaha_NE`, `Winnipeg_MB`). For all other countries, uses the 2-character ISO 3166 country code (e.g., `York_GB`, `Munich_DE`).
 - **EXIF Date & Offline Reverse Geocoding**: Automatically extracts capture date (`DateTimeOriginal` / `DateTimeDigitized` / `DateTime`) and GPS coordinates from EXIF, resolving city/state/country offline via `reverse_geocoder`.

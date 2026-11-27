@@ -31,6 +31,27 @@ MONTH_ABBR: tuple[str, ...] = (
     "Dec",
 )
 MONTH_LOOKUP: dict[str, int] = {m.lower(): idx + 1 for idx, m in enumerate(MONTH_ABBR)}
+_FULL_MONTH_LOOKUP: dict[str, int] = {
+    **MONTH_LOOKUP,
+    "january": 1,
+    "february": 2,
+    "march": 3,
+    "april": 4,
+    "may": 5,
+    "june": 6,
+    "july": 7,
+    "august": 8,
+    "sept": 9,
+    "september": 9,
+    "october": 10,
+    "november": 11,
+    "december": 12,
+}
+_YEAR_ONLY_RE = re.compile(r"^(\d{4})$")
+_MONTH_NAME_YEAR_RE = re.compile(r"^([A-Za-z]+)[\s,./-]*(\d{4})$")
+_YEAR_MONTH_NAME_RE = re.compile(r"^(\d{4})[\s,./-]+([A-Za-z]+)$")
+_MONTH_NUM_YEAR_RE = re.compile(r"^(\d{1,2})[\s./-]+(\d{4})$")
+_YEAR_MONTH_NUM_RE = re.compile(r"^(\d{4})[\s./-]+(\d{1,2})$")
 
 JPEG_EXTENSIONS: frozenset[str] = frozenset({".jpg", ".jpeg"})
 
@@ -43,11 +64,12 @@ _NATURAL_SORT_RE = re.compile(r"(\d+)")
 # e.g. BNSF-1234-Omaha_NE-[7-Oct-2021]-000.jpg
 #      DRGW-5371-Pueblo_CO-[Aug-1987]-000.jpg
 #      DRGW-5371-Pueblo_CO-[1987]-000.jpg
+#      DRGW-5371-Pueblo_CO-[unknown]-000.jpg
 _EXISTING_NAME_RE = re.compile(
     r"^(?P<mark>[A-Za-z0-9]+)"
     r"-(?P<number>[A-Za-z0-9]+)"
     r"(?:-(?P<location>[^\[\]]+?))?"
-    r"(?:-\[(?:(?:(?P<day>\d{1,2})-)?(?P<mon>[A-Za-z]{3})-)?(?P<year>\d{4})\])?"
+    r"(?:-\[(?:(?P<unknown>(?i:unknown))|(?:(?:(?P<day>\d{1,2})-)?(?P<mon>[A-Za-z]{3})-)?(?P<year>\d{4}))\])?"
     r"-(?P<seq>\d{3})$"
 )
 
@@ -88,19 +110,81 @@ def sanitize_token(value: str, replace_spaces: str = "_") -> str:
     return text.strip("._- ")
 
 
-def format_date_token(photo_date: date, precision: str = "day") -> str:
+def format_date_token(photo_date: date | None, precision: str = "day") -> str:
     """Format date token (cross-platform, locale-independent).
 
-    - precision='day':   [7-Oct-2021]
-    - precision='month': [Aug-1987]
-    - precision='year':  [1987]
+    - precision='day':     [7-Oct-2021]
+    - precision='month':   [Aug-1987]
+    - precision='year':    [1987]
+    - precision='unknown': [unknown]
     """
+    if precision == "unknown":
+        return "[unknown]"
+    if photo_date is None:
+        return ""
     if precision == "year":
         return f"[{photo_date.year}]"
     month = MONTH_ABBR[photo_date.month - 1]
     if precision == "month":
         return f"[{month}-{photo_date.year}]"
     return f"[{photo_date.day}-{month}-{photo_date.year}]"
+
+
+def parse_inexact_date(text: str, precision: str) -> date | None:
+    """Parse free-typed month/year or year-only input into a normalized date.
+
+    - precision='month': accepts 'Aug-1987', 'Aug 1987', 'August 1987',
+      'Aug1987', '8/1987', '08-1987', '1987-08', '1987 Aug', etc.
+    - precision='year': accepts a 4-digit year such as '1987'.
+    Returns None if the text cannot be parsed as a valid date for `precision`.
+    """
+    cleaned = text.strip()
+    if not cleaned:
+        return None
+
+    if precision == "year":
+        match = _YEAR_ONLY_RE.match(cleaned)
+        if not match:
+            return None
+        year = int(match.group(1))
+        if 1800 <= year <= 2100:
+            return date(year, 1, 1)
+        return None
+
+    if precision == "month":
+        match = _MONTH_NAME_YEAR_RE.match(cleaned)
+        if match:
+            month = _FULL_MONTH_LOOKUP.get(match.group(1).lower())
+            year = int(match.group(2))
+            if month is not None and 1800 <= year <= 2100:
+                return date(year, month, 1)
+            return None
+
+        match = _YEAR_MONTH_NAME_RE.match(cleaned)
+        if match:
+            year = int(match.group(1))
+            month = _FULL_MONTH_LOOKUP.get(match.group(2).lower())
+            if month is not None and 1800 <= year <= 2100:
+                return date(year, month, 1)
+            return None
+
+        match = _MONTH_NUM_YEAR_RE.match(cleaned)
+        if match:
+            month = int(match.group(1))
+            year = int(match.group(2))
+            if 1 <= month <= 12 and 1800 <= year <= 2100:
+                return date(year, month, 1)
+            return None
+
+        match = _YEAR_MONTH_NUM_RE.match(cleaned)
+        if match:
+            year = int(match.group(1))
+            month = int(match.group(2))
+            if 1 <= month <= 12 and 1800 <= year <= 2100:
+                return date(year, month, 1)
+            return None
+
+    return None
 
 
 def format_location(city: str, state: str, country: str) -> str:
@@ -136,9 +220,7 @@ def build_base_stem(meta: PhotoMetadata) -> str:
     mark = normalize_reporting_mark(meta.reporting_mark)
     number = sanitize_token(meta.car_number.upper(), replace_spaces="")
     location = format_location(meta.city, meta.state, meta.country)
-    date_tok = (
-        format_date_token(meta.photo_date, meta.date_precision) if meta.photo_date else ""
-    )
+    date_tok = format_date_token(meta.photo_date, meta.date_precision)
 
     parts = [p for p in (mark, number, location, date_tok) if p]
     return "-".join(parts)
@@ -196,33 +278,36 @@ def parse_existing_filename(path: Path) -> PhotoMetadata | None:
 
     parsed_date: date | None = None
     date_precision = "day"
-    day_s = match.group("day")
-    mon_s = match.group("mon")
-    year_s = match.group("year")
-    if year_s:
-        year = int(year_s)
-        if day_s and mon_s:
-            month = MONTH_LOOKUP.get(mon_s.lower())
-            if month is not None:
+    if match.group("unknown"):
+        date_precision = "unknown"
+    else:
+        day_s = match.group("day")
+        mon_s = match.group("mon")
+        year_s = match.group("year")
+        if year_s:
+            year = int(year_s)
+            if day_s and mon_s:
+                month = MONTH_LOOKUP.get(mon_s.lower())
+                if month is not None:
+                    try:
+                        parsed_date = date(year, month, int(day_s))
+                        date_precision = "day"
+                    except ValueError:
+                        parsed_date = None
+            elif mon_s:
+                month = MONTH_LOOKUP.get(mon_s.lower())
+                if month is not None:
+                    try:
+                        parsed_date = date(year, month, 1)
+                        date_precision = "month"
+                    except ValueError:
+                        parsed_date = None
+            else:
                 try:
-                    parsed_date = date(year, month, int(day_s))
-                    date_precision = "day"
+                    parsed_date = date(year, 1, 1)
+                    date_precision = "year"
                 except ValueError:
                     parsed_date = None
-        elif mon_s:
-            month = MONTH_LOOKUP.get(mon_s.lower())
-            if month is not None:
-                try:
-                    parsed_date = date(year, month, 1)
-                    date_precision = "month"
-                except ValueError:
-                    parsed_date = None
-        else:
-            try:
-                parsed_date = date(year, 1, 1)
-                date_precision = "year"
-            except ValueError:
-                parsed_date = None
 
     city = ""
     state = ""

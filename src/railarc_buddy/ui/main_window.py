@@ -7,7 +7,7 @@ from __future__ import annotations
 from datetime import date
 from pathlib import Path
 
-from PySide6.QtCore import QDate, QRegularExpression, Qt
+from PySide6.QtCore import QDate, QRegularExpression, Qt, QTimer
 from PySide6.QtGui import QAction, QKeySequence, QRegularExpressionValidator, QShortcut
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSplitter,
+    QStackedWidget,
     QStatusBar,
     QVBoxLayout,
     QWidget,
@@ -51,14 +52,27 @@ from railarc_buddy.models import (
     RenameRecord,
 )
 from railarc_buddy.naming import (
+    MONTH_ABBR,
     list_jpeg_files,
     normalize_reporting_mark,
     parse_existing_filename,
+    parse_inexact_date,
     resolve_target_path,
 )
 from railarc_buddy.ui.image_viewer import HoverZoomImageViewer
 from railarc_buddy.ui.settings_dialog import SettingsDialog
 from railarc_buddy.ui.workers import CsvGeocodeWorker, GeminiWorker, GeocodeWorker
+
+
+class _SelectAllLineEdit(QLineEdit):
+    """QLineEdit that selects all text on focus-in so the user can type immediately."""
+
+    def focusInEvent(self, event) -> None:  # noqa: N802
+        super().focusInEvent(event)
+        if event.reason() == Qt.FocusReason.MouseFocusReason:
+            QTimer.singleShot(0, self.selectAll)
+        else:
+            self.selectAll()
 
 
 class MainWindow(QMainWindow):
@@ -101,6 +115,7 @@ class MainWindow(QMainWindow):
         self._last_location: tuple[str, str, str] = ("", "", "")
         self._last_date: date | None = None
         self._last_date_precision: str = "day"
+        self._has_last_date: bool = False
         self._undo_stack: list[RenameRecord] = []
 
         # Async worker tracking
@@ -326,14 +341,6 @@ class MainWindow(QMainWindow):
         gps_row.addWidget(self.apply_gps_btn)
         loc_form.addRow("", gps_row)
 
-        self.location_locked_warning = QLabel("Location locked — keeping current City / State / Country")
-        self.location_locked_warning.setStyleSheet(
-            "color: #dc2626; font-size: 11px; font-weight: 700;"
-        )
-        self.location_locked_warning.setWordWrap(True)
-        self.location_locked_warning.setVisible(False)
-        loc_form.addRow("", self.location_locked_warning)
-
         self.lock_location_check = QCheckBox(
             "Lock current location (keep City / State / Country)"
         )
@@ -358,31 +365,42 @@ class MainWindow(QMainWindow):
         date_form = QFormLayout(date_group)
         date_form.setSpacing(8)
 
-        date_row = QHBoxLayout()
-        self.include_date_check = QCheckBox("Use date")
-        self.include_date_check.setChecked(True)
-        self.include_date_check.toggled.connect(self._on_include_date_toggled)
+        self.date_input_stack = QStackedWidget()
 
         self.date_edit = QDateEdit()
         self.date_edit.setCalendarPopup(True)
         self.date_edit.setDisplayFormat("d-MMM-yyyy")
         self.date_edit.setDate(QDate.currentDate())
-        self.date_edit.dateChanged.connect(self._update_preview)
+        self.date_edit.dateChanged.connect(self._on_exact_date_changed)
 
-        date_row.addWidget(self.include_date_check)
-        date_row.addWidget(self.date_edit, 1)
-        date_form.addRow("Date:", date_row)
+        self.inexact_date_edit = _SelectAllLineEdit()
+        self.inexact_date_edit.setPlaceholderText("e.g. Aug-1987 or 8/1987")
+        self.inexact_date_edit.setClearButtonEnabled(True)
+        self.inexact_date_edit.textChanged.connect(self._on_inexact_date_changed)
+        self.inexact_date_edit.returnPressed.connect(self._on_enter_pressed)
+
+        self.date_input_stack.addWidget(self.date_edit)
+        self.date_input_stack.addWidget(self.inexact_date_edit)
+        date_form.addRow("Date:", self.date_input_stack)
 
         self.date_precision_combo = QComboBox()
         self.date_precision_combo.addItem("Exact (Day-Mon-Year)", "day")
         self.date_precision_combo.addItem("Month & Year (Mon-Year)", "month")
         self.date_precision_combo.addItem("Year only (Year)", "year")
+        self.date_precision_combo.addItem("Unknown ([unknown])", "unknown")
         self.date_precision_combo.currentIndexChanged.connect(self._on_date_precision_changed)
         date_form.addRow("Precision:", self.date_precision_combo)
 
+        date_status_row = QHBoxLayout()
         self.date_status_label = QLabel("No EXIF date")
         self.date_status_label.setStyleSheet("color: #6b7280; font-size: 11px;")
-        date_form.addRow("", self.date_status_label)
+        self.date_status_label.setWordWrap(True)
+        self.apply_exif_date_btn = QPushButton("Use EXIF Date")
+        self.apply_exif_date_btn.setEnabled(False)
+        self.apply_exif_date_btn.clicked.connect(self._apply_exif_date)
+        date_status_row.addWidget(self.date_status_label, 1)
+        date_status_row.addWidget(self.apply_exif_date_btn)
+        date_form.addRow("", date_status_row)
 
         self.sticky_date_check = QCheckBox("Carry over date when next photo has no EXIF date")
         self.sticky_date_check.setChecked(True)
@@ -667,10 +685,13 @@ class MainWindow(QMainWindow):
         country = self.country_edit.text().strip()
         if city or state or country:
             self._last_location = (city, state, country)
-        if self.include_date_check.isChecked():
-            qd = self.date_edit.date()
-            self._last_date = date(qd.year(), qd.month(), qd.day())
-            self._last_date_precision = self._current_date_precision()
+        precision = self._current_date_precision()
+        self._last_date_precision = precision
+        self._has_last_date = True
+        if precision == "unknown":
+            self._last_date = None
+        else:
+            self._last_date = self._current_parsed_date(precision)
 
     def go_previous(self) -> None:
         if self._current_index > 0:
@@ -699,6 +720,22 @@ class MainWindow(QMainWindow):
         self._current_gps_source = ""
         self.apply_gps_btn.setEnabled(False)
         self.gps_status_label.setToolTip("")
+
+        exif_date_str = (
+            f"{self._current_exif.photo_date.day}-"
+            f"{MONTH_ABBR[self._current_exif.photo_date.month - 1]}-"
+            f"{self._current_exif.photo_date.year}"
+            if self._current_exif.photo_date is not None
+            else ""
+        )
+        if exif_date_str:
+            self.apply_exif_date_btn.setEnabled(True)
+            self.apply_exif_date_btn.setToolTip(f"Restore exact EXIF date ({exif_date_str})")
+            self.date_status_label.setToolTip(self._current_exif.date_source)
+        else:
+            self.apply_exif_date_btn.setEnabled(False)
+            self.apply_exif_date_btn.setToolTip("")
+            self.date_status_label.setToolTip("")
 
         meta_bits: list[str] = []
         if w and h:
@@ -758,31 +795,32 @@ class MainWindow(QMainWindow):
                 self.country_edit.clear()
 
             # Date initialization
-            if parsed_existing and parsed_existing.photo_date is not None:
-                d = parsed_existing.photo_date
-                self.include_date_check.setChecked(True)
-                self._set_date_controls_enabled(True)
+            if parsed_existing and (
+                parsed_existing.photo_date is not None
+                or parsed_existing.date_precision == "unknown"
+            ):
+                if parsed_existing.photo_date is not None:
+                    d = parsed_existing.photo_date
+                    self.date_edit.setDate(QDate(d.year, d.month, d.day))
                 self._set_date_precision(parsed_existing.date_precision)
-                self.date_edit.setDate(QDate(d.year, d.month, d.day))
-                self.date_status_label.setText("Parsed from existing filename")
+                if exif_date_str:
+                    self.date_status_label.setText(f"From filename (EXIF: {exif_date_str})")
+                else:
+                    self.date_status_label.setText("Parsed from existing filename")
             elif self._current_exif.photo_date is not None:
                 d = self._current_exif.photo_date
-                self.include_date_check.setChecked(True)
-                self._set_date_controls_enabled(True)
+                self.date_edit.setDate(QDate(d.year, d.month, d.day))
                 self._set_date_precision("day")
-                self.date_edit.setDate(QDate(d.year, d.month, d.day))
-                self.date_status_label.setText(f"From {self._current_exif.date_source}")
-            elif self.sticky_date_check.isChecked() and self._last_date is not None:
-                d = self._last_date
-                self.include_date_check.setChecked(True)
-                self._set_date_controls_enabled(True)
+                self.date_status_label.setText(f"EXIF Date: {exif_date_str}")
+            elif self.sticky_date_check.isChecked() and self._has_last_date:
+                if self._last_date is not None:
+                    d = self._last_date
+                    self.date_edit.setDate(QDate(d.year, d.month, d.day))
                 self._set_date_precision(self._last_date_precision)
-                self.date_edit.setDate(QDate(d.year, d.month, d.day))
                 self.date_status_label.setText("No EXIF date (carried over)")
             else:
-                self.include_date_check.setChecked(False)
-                self._set_date_controls_enabled(False)
-                self.date_status_label.setText("No EXIF date found")
+                self._set_date_precision("unknown")
+                self.date_status_label.setText("No EXIF date found (set to unknown)")
         finally:
             self._updating_fields = False
 
@@ -1163,14 +1201,26 @@ class MainWindow(QMainWindow):
 
     def _on_lock_location_toggled(self, checked: bool) -> None:
         self.sticky_location_check.setEnabled(not checked)
-        self.location_locked_warning.setVisible(checked)
+        self.lock_location_check.setStyleSheet(
+            "color: #dc2626; font-weight: 700;" if checked else ""
+        )
 
     def _current_date_precision(self) -> str:
         return str(self.date_precision_combo.currentData() or "day")
 
-    def _set_date_controls_enabled(self, enabled: bool) -> None:
-        self.date_edit.setEnabled(enabled)
-        self.date_precision_combo.setEnabled(enabled)
+    def _format_inexact_date_text(self, qd: QDate, precision: str) -> str:
+        if precision == "year":
+            return f"{qd.year():04d}"
+        month = MONTH_ABBR[qd.month() - 1]
+        return f"{month}-{qd.year():04d}"
+
+    def _current_parsed_date(self, precision: str) -> date | None:
+        if precision == "unknown":
+            return None
+        if precision in {"month", "year"}:
+            return parse_inexact_date(self.inexact_date_edit.text(), precision)
+        qd = self.date_edit.date()
+        return date(qd.year(), qd.month(), qd.day())
 
     def _set_date_precision(self, precision: str) -> None:
         idx = self.date_precision_combo.findData(precision)
@@ -1183,22 +1233,64 @@ class MainWindow(QMainWindow):
         self._apply_date_edit_format(precision)
 
     def _apply_date_edit_format(self, precision: str) -> None:
-        if precision == "year":
-            self.date_edit.setCalendarPopup(False)
-            self.date_edit.setDisplayFormat("yyyy")
-        elif precision == "month":
-            self.date_edit.setCalendarPopup(False)
-            self.date_edit.setDisplayFormat("MMM-yyyy")
-        else:
-            self.date_edit.setDisplayFormat("d-MMM-yyyy")
-            self.date_edit.setCalendarPopup(True)
+        if precision == "unknown":
+            self.date_input_stack.setCurrentWidget(self.date_edit)
+            self.date_edit.setEnabled(False)
+            return
+        if precision in {"month", "year"}:
+            self.date_input_stack.setCurrentWidget(self.inexact_date_edit)
+            self.inexact_date_edit.setEnabled(True)
+            self.inexact_date_edit.setPlaceholderText(
+                "e.g. Aug-1987 or 8/1987" if precision == "month" else "e.g. 1987"
+            )
+            self.inexact_date_edit.blockSignals(True)
+            self.inexact_date_edit.setText(
+                self._format_inexact_date_text(self.date_edit.date(), precision)
+            )
+            self.inexact_date_edit.blockSignals(False)
+            return
+        self.date_input_stack.setCurrentWidget(self.date_edit)
+        self.date_edit.setEnabled(True)
+        self.date_edit.setDisplayFormat("d-MMM-yyyy")
+        self.date_edit.setCalendarPopup(True)
 
-    def _on_include_date_toggled(self, checked: bool) -> None:
-        self._set_date_controls_enabled(checked)
+    def _on_exact_date_changed(self, qd: QDate) -> None:
+        precision = self._current_date_precision()
+        if precision in {"month", "year"}:
+            self.inexact_date_edit.blockSignals(True)
+            self.inexact_date_edit.setText(self._format_inexact_date_text(qd, precision))
+            self.inexact_date_edit.blockSignals(False)
+        self._update_preview()
+
+    def _on_inexact_date_changed(self, text: str) -> None:
+        precision = self._current_date_precision()
+        parsed = parse_inexact_date(text, precision)
+        if parsed is not None:
+            self.date_edit.blockSignals(True)
+            self.date_edit.setDate(QDate(parsed.year, parsed.month, parsed.day))
+            self.date_edit.blockSignals(False)
         self._update_preview()
 
     def _on_date_precision_changed(self) -> None:
-        self._apply_date_edit_format(self._current_date_precision())
+        precision = self._current_date_precision()
+        self._apply_date_edit_format(precision)
+        if precision in {"month", "year"} and not self._updating_fields:
+            self.inexact_date_edit.setFocus()
+            self.inexact_date_edit.selectAll()
+        self._update_preview()
+
+    def _apply_exif_date(self) -> None:
+        d = self._current_exif.photo_date
+        if d is None:
+            return
+        self._updating_fields = True
+        try:
+            self.date_edit.setDate(QDate(d.year, d.month, d.day))
+            self._set_date_precision("day")
+            exif_date_str = f"{d.day}-{MONTH_ABBR[d.month - 1]}-{d.year}"
+            self.date_status_label.setText(f"EXIF Date: {exif_date_str}")
+        finally:
+            self._updating_fields = False
         self._update_preview()
 
     def _on_mark_changed(self, text: str) -> None:
@@ -1226,7 +1318,7 @@ class MainWindow(QMainWindow):
             self.rename_current_image()
 
     def _copy_previous_context(self) -> None:
-        if not any(self._last_location) and self._last_date is None:
+        if not any(self._last_location) and not self._has_last_date:
             self.statusBar().showMessage("No previous location or date to copy yet.", 3000)
             return
         self._updating_fields = True
@@ -1235,28 +1327,19 @@ class MainWindow(QMainWindow):
                 self.city_edit.setText(self._last_location[0])
                 self.state_edit.setText(self._last_location[1])
                 self.country_edit.setText(self._last_location[2])
-            if self._last_date is not None:
-                self.include_date_check.setChecked(True)
-                self._set_date_controls_enabled(True)
+            if self._has_last_date:
+                if self._last_date is not None:
+                    self.date_edit.setDate(
+                        QDate(self._last_date.year, self._last_date.month, self._last_date.day)
+                    )
                 self._set_date_precision(self._last_date_precision)
-                self.date_edit.setDate(
-                    QDate(self._last_date.year, self._last_date.month, self._last_date.day)
-                )
         finally:
             self._updating_fields = False
         self._update_preview()
 
     def current_metadata(self) -> PhotoMetadata:
-        photo_date: date | None = None
         date_precision = self._current_date_precision()
-        if self.include_date_check.isChecked():
-            qd = self.date_edit.date()
-            if date_precision == "year":
-                photo_date = date(qd.year(), 1, 1)
-            elif date_precision == "month":
-                photo_date = date(qd.year(), qd.month(), 1)
-            else:
-                photo_date = date(qd.year(), qd.month(), qd.day())
+        photo_date = self._current_parsed_date(date_precision)
 
         return PhotoMetadata(
             reporting_mark=self.mark_edit.text().strip(),
@@ -1280,6 +1363,18 @@ class MainWindow(QMainWindow):
             return
 
         meta = self.current_metadata()
+        if meta.date_precision in {"month", "year"} and meta.photo_date is None:
+            if meta.date_precision == "month":
+                self.preview_label.setText("Enter month & year (e.g. Aug-1987)")
+                self.preview_note_label.setText(
+                    "Accepted formats: Aug-1987, Aug 1987, August 1987, 8/1987, 1987-08"
+                )
+            else:
+                self.preview_label.setText("Enter 4-digit year (e.g. 1987)")
+                self.preview_note_label.setText("")
+            self.rename_btn.setEnabled(False)
+            return
+
         if not meta.reporting_mark or not meta.car_number:
             self.preview_label.setText("Enter reporting mark and car number")
             self.preview_note_label.setText("")
@@ -1324,6 +1419,15 @@ class MainWindow(QMainWindow):
             return
 
         meta = self.current_metadata()
+        if meta.date_precision in {"month", "year"} and meta.photo_date is None:
+            QMessageBox.warning(
+                self,
+                "Invalid Date",
+                "Please enter a valid month and year (e.g. Aug-1987) or 4-digit year before renaming.",
+            )
+            self.inexact_date_edit.setFocus()
+            return
+
         if not meta.reporting_mark or not meta.car_number:
             QMessageBox.warning(
                 self,
@@ -1433,3 +1537,4 @@ class MainWindow(QMainWindow):
         if not has_images:
             self.counter_label.setText("0 / 0")
             self.rename_btn.setEnabled(False)
+            self.apply_exif_date_btn.setEnabled(False)
