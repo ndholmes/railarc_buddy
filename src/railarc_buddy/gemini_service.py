@@ -1,0 +1,151 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Nathan Holmes <maverick@drgw.net>
+"""Gemini vision integration for detecting railroad reporting marks & numbers."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import re
+from pathlib import Path
+
+from PIL import Image, ImageOps
+
+from railarc_buddy.models import DetectionResult
+from railarc_buddy.naming import normalize_reporting_mark
+
+DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
+
+AVAILABLE_GEMINI_MODELS: tuple[str, ...] = (
+    "gemini-3.8-flash",
+    "gemini-4-hydrogen",
+    "gemini-4-argon",
+    "gemini-4-neon",
+    "gemini-4-carbon",
+)
+
+_DEPRECATED_MODEL_PREFIXES: tuple[str, ...] = ("gemini-1.", "gemini-2.")
+
+
+def normalize_model_name(model: str | None) -> str:
+    """Ensure model is at least gemini-3.8-flash, upgrading legacy 1.x/2.x entries."""
+    cleaned = (model or "").strip()
+    if not cleaned or cleaned.lower().startswith(_DEPRECATED_MODEL_PREFIXES):
+        return DEFAULT_GEMINI_MODEL
+    return cleaned
+
+_PROMPT = """\
+You are an expert in North American and international railroad equipment roster photography.
+Inspect this photograph of railroad equipment (locomotive, freight car, passenger car, caboose, or maintenance-of-way car).
+
+Identify the PRIMARY subject vehicle's:
+1. reporting_mark: The railroad reporting mark or owner initials stenciled on the equipment (for example: BNSF, UP, NS, CSXT, TTX, GATX, CN, CP, AMTK, KCS, FURX). Use uppercase letters only, no spaces. If there are multiple vehicles in the background, focus only on the main foreground roster subject.
+2. car_number: The road number or car number associated with that reporting mark (digits only, e.g. "1234" or "704521", without spaces or punctuation).
+3. confidence: "high", "medium", or "low".
+4. notes: Brief 1-sentence note explaining what you read or any ambiguity (e.g., weathered stencil, partially obscured).
+
+Return ONLY valid JSON matching this schema:
+{
+  "reporting_mark": "string",
+  "car_number": "string",
+  "confidence": "high" | "medium" | "low",
+  "notes": "string"
+}
+If you cannot determine a field, return an empty string for it.
+"""
+
+
+class GeminiConfigError(RuntimeError):
+    """Raised when Gemini API credentials or SDK are not available."""
+
+
+def resolve_api_key(override_key: str = "") -> str:
+    """Resolve Gemini API key from explicit override or environment variables."""
+    if override_key and override_key.strip():
+        return override_key.strip()
+    return (
+        os.environ.get("GEMINI_API_KEY", "").strip()
+        or os.environ.get("GOOGLE_API_KEY", "").strip()
+    )
+
+
+def _prepare_jpeg_bytes(image_path: Path, max_dimension: int = 2048) -> bytes:
+    """Load, auto-orient, resize if huge, and encode as JPEG bytes."""
+    with Image.open(image_path) as img:
+        img = ImageOps.exif_transpose(img)
+        if img.mode not in ("RGB", "L"):
+            img = img.convert("RGB")
+        if max(img.size) > max_dimension:
+            img.thumbnail((max_dimension, max_dimension), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=88)
+        return buf.getvalue()
+
+
+def _parse_response_json(raw_text: str) -> DetectionResult:
+    cleaned = raw_text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+
+    data = json.loads(cleaned)
+    mark = normalize_reporting_mark(str(data.get("reporting_mark", "") or ""))
+
+    num_raw = str(data.get("car_number", "") or "")
+    number = re.sub(r"[^0-9A-Za-z]", "", num_raw)
+
+    confidence = str(data.get("confidence", "medium") or "medium").lower()
+    if confidence not in {"high", "medium", "low"}:
+        confidence = "medium"
+
+    notes = str(data.get("notes", "") or "").strip()
+    return DetectionResult(
+        reporting_mark=mark,
+        car_number=number,
+        confidence=confidence,
+        notes=notes,
+    )
+
+
+def detect_reporting_marks(
+    image_path: Path,
+    api_key: str = "",
+    model: str = DEFAULT_GEMINI_MODEL,
+) -> DetectionResult:
+    """Send an image to Gemini and return detected reporting mark & car number."""
+    resolved_key = resolve_api_key(api_key)
+    if not resolved_key:
+        raise GeminiConfigError(
+            "No Gemini API key configured. Set the GEMINI_API_KEY environment "
+            "variable or enter a key in Settings."
+        )
+
+    try:
+        from google import genai
+        from google.genai import types
+    except ImportError as exc:
+        raise GeminiConfigError(
+            "The 'google-genai' package is not installed. "
+            "Install it with: pip install google-genai"
+        ) from exc
+
+    image_bytes = _prepare_jpeg_bytes(image_path)
+    client = genai.Client(api_key=resolved_key)
+    response = client.models.generate_content(
+        model=normalize_model_name(model),
+        contents=[
+            types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg"),
+            _PROMPT,
+        ],
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            temperature=0.1,
+        ),
+    )
+
+    text = getattr(response, "text", None) or ""
+    if not text.strip():
+        raise RuntimeError("Gemini returned an empty response.")
+
+    return _parse_response_json(text)

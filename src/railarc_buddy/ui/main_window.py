@@ -1,0 +1,1092 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Nathan Holmes <maverick@drgw.net>
+"""Main application window for RailARC Buddy."""
+
+from __future__ import annotations
+
+from datetime import date
+from pathlib import Path
+
+from PySide6.QtCore import QDate, QRegularExpression, Qt
+from PySide6.QtGui import QAction, QKeySequence, QRegularExpressionValidator, QShortcut
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QDateEdit,
+    QFileDialog,
+    QFormLayout,
+    QFrame,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QScrollArea,
+    QSplitter,
+    QStatusBar,
+    QVBoxLayout,
+    QWidget,
+)
+
+from railarc_buddy import __author__, __license__, __version__
+from railarc_buddy.config import open_settings
+from railarc_buddy.exif_service import extract_exif_info
+from railarc_buddy.gemini_service import (
+    DEFAULT_GEMINI_MODEL,
+    normalize_model_name,
+    resolve_api_key,
+)
+from railarc_buddy.models import DetectionResult, ExifInfo, GeocodeResult, PhotoMetadata, RenameRecord
+from railarc_buddy.naming import (
+    list_jpeg_files,
+    normalize_reporting_mark,
+    parse_existing_filename,
+    resolve_target_path,
+)
+from railarc_buddy.ui.image_viewer import HoverZoomImageViewer
+from railarc_buddy.ui.settings_dialog import SettingsDialog
+from railarc_buddy.ui.workers import GeminiWorker, GeocodeWorker
+
+
+class MainWindow(QMainWindow):
+    """Split-pane railroad roster photo renamer window."""
+
+    def __init__(
+        self,
+        initial_dir: Path | None = None,
+        config_path: Path | None = None,
+    ) -> None:
+        super().__init__()
+        self.setWindowTitle("RailARC Buddy — Railroad Roster Photo Renamer")
+        self.resize(1280, 800)
+
+        self._settings = open_settings(config_path)
+        self._api_key: str = str(self._settings.value("gemini/api_key", "") or "")
+        self._gemini_model: str = normalize_model_name(
+            str(self._settings.value("gemini/model", DEFAULT_GEMINI_MODEL) or "")
+        )
+        self._loupe_diameter: int = int(self._settings.value("viewer/loupe_diameter", 270))
+        self._auto_advance: bool = self._settings.value("workflow/auto_advance", True, type=bool)
+
+        # Directory & image state
+        self._directory: Path | None = None
+        self._images: list[Path] = []
+        self._current_index: int = -1
+        self._current_exif: ExifInfo = ExifInfo()
+        self._current_geocode: GeocodeResult | None = None
+        self._last_location: tuple[str, str, str] = ("", "", "")
+        self._last_date: date | None = None
+        self._undo_stack: list[RenameRecord] = []
+
+        # Async worker tracking
+        self._request_counter = 0
+        self._active_geocode_request_id = 0
+        self._active_gemini_request_id = 0
+        self._active_workers: set = set()
+        self._updating_fields = False
+
+        self._build_menu()
+        self._build_ui()
+        self._build_shortcuts()
+        self._restore_window_state()
+        self._refresh_ui_state()
+
+        if initial_dir and initial_dir.is_dir():
+            self.load_directory(initial_dir)
+
+    # ------------------------------------------------------------------
+    # UI Construction
+    # ------------------------------------------------------------------
+
+    def _build_menu(self) -> None:
+        menu_bar = self.menuBar()
+
+        file_menu = menu_bar.addMenu("&File")
+        open_action = QAction("&Open Folder...", self)
+        open_action.setShortcut(QKeySequence.StandardKey.Open)
+        open_action.triggered.connect(self.choose_directory)
+        file_menu.addAction(open_action)
+
+        reload_action = QAction("&Refresh Folder", self)
+        reload_action.setShortcut(QKeySequence("F5"))
+        reload_action.triggered.connect(self.reload_directory)
+        file_menu.addAction(reload_action)
+
+        file_menu.addSeparator()
+
+        settings_action = QAction("&Settings...", self)
+        settings_action.setShortcut(QKeySequence("Ctrl+,"))
+        settings_action.triggered.connect(self.open_settings)
+        file_menu.addAction(settings_action)
+
+        file_menu.addSeparator()
+
+        quit_action = QAction("&Quit", self)
+        quit_action.setShortcut(QKeySequence.StandardKey.Quit)
+        quit_action.triggered.connect(self.close)
+        file_menu.addAction(quit_action)
+
+        edit_menu = menu_bar.addMenu("&Edit")
+        self._undo_action = QAction("&Undo Last Rename", self)
+        self._undo_action.setShortcut(QKeySequence.StandardKey.Undo)
+        self._undo_action.setEnabled(False)
+        self._undo_action.triggered.connect(self.undo_last_rename)
+        edit_menu.addAction(self._undo_action)
+
+        detect_action = QAction("&Detect Reporting Marks (Gemini)", self)
+        detect_action.setShortcut(QKeySequence("Ctrl+D"))
+        detect_action.triggered.connect(self.run_gemini_detection)
+        edit_menu.addAction(detect_action)
+
+        help_menu = menu_bar.addMenu("&Help")
+        about_action = QAction("&About RailARC Buddy", self)
+        about_action.triggered.connect(self.show_about_dialog)
+        help_menu.addAction(about_action)
+
+    def _build_ui(self) -> None:
+        central = QWidget()
+        self.setCentralWidget(central)
+        outer = QVBoxLayout(central)
+        outer.setContentsMargins(10, 8, 10, 8)
+        outer.setSpacing(8)
+
+        # --- Top bar ---
+        top_bar = QHBoxLayout()
+        self.open_folder_btn = QPushButton("Open Folder...")
+        self.open_folder_btn.clicked.connect(self.choose_directory)
+
+        self.folder_label = QLabel("No folder selected")
+        self.folder_label.setStyleSheet("color: #6b7280;")
+        self.folder_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+
+        self.counter_label = QLabel("0 / 0")
+        self.counter_label.setStyleSheet("font-weight: 600; padding: 0 8px;")
+
+        self.settings_btn = QPushButton("Settings")
+        self.settings_btn.clicked.connect(self.open_settings)
+
+        top_bar.addWidget(self.open_folder_btn)
+        top_bar.addWidget(self.folder_label, 1)
+        top_bar.addWidget(self.counter_label)
+        top_bar.addWidget(self.settings_btn)
+        outer.addLayout(top_bar)
+
+        # --- Center splitter: Left Image Viewer | Right Metadata Form ---
+        self.splitter = QSplitter(Qt.Orientation.Horizontal)
+
+        # Left panel
+        left_panel = QWidget()
+        left_layout = QVBoxLayout(left_panel)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        left_layout.setSpacing(6)
+
+        viewer_header = QHBoxLayout()
+        self.filename_label = QLabel("—")
+        self.filename_label.setStyleSheet("font-weight: 600; font-size: 13px;")
+        self.filename_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+
+        self.renamed_badge = QLabel("RENAMED")
+        self.renamed_badge.setStyleSheet(
+            "background: #14532d; color: #bbf7d0; font-size: 10px; font-weight: 700; "
+            "padding: 2px 6px; border-radius: 4px;"
+        )
+        self.renamed_badge.setVisible(False)
+
+        self.image_meta_label = QLabel("")
+        self.image_meta_label.setStyleSheet("color: #6b7280; font-size: 11px;")
+
+        self.zoom_mode_combo = QComboBox()
+        self.zoom_mode_combo.addItem("Hover Loupe", "loupe")
+        self.zoom_mode_combo.addItem("Full-Pane Zoom", "full")
+        self.zoom_mode_combo.addItem("Zoom Off", "off")
+        saved_mode = str(self._settings.value("viewer/zoom_mode", "loupe") or "loupe")
+        mode_idx = self.zoom_mode_combo.findData(saved_mode)
+        self.zoom_mode_combo.setCurrentIndex(mode_idx if mode_idx >= 0 else 0)
+        self.zoom_mode_combo.currentIndexChanged.connect(self._on_zoom_mode_changed)
+
+        viewer_header.addWidget(self.filename_label)
+        viewer_header.addWidget(self.renamed_badge)
+        viewer_header.addStretch(1)
+        viewer_header.addWidget(self.image_meta_label)
+        viewer_header.addWidget(self.zoom_mode_combo)
+        left_layout.addLayout(viewer_header)
+
+        self.viewer = HoverZoomImageViewer()
+        self.viewer.set_loupe_diameter(self._loupe_diameter)
+        self.viewer.set_zoom_mode(saved_mode)
+        self.viewer.folder_dropped.connect(self.load_directory)
+        left_layout.addWidget(self.viewer, 1)
+
+        # Right panel (scrollable so smaller screens never clip fields)
+        right_scroll = QScrollArea()
+        right_scroll.setWidgetResizable(True)
+        right_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        right_scroll.setMinimumWidth(360)
+
+        right_container = QWidget()
+        right_layout = QVBoxLayout(right_container)
+        right_layout.setContentsMargins(6, 0, 6, 0)
+        right_layout.setSpacing(10)
+
+        # --- Equipment Identification ---
+        equip_group = QGroupBox("Equipment")
+        equip_form = QFormLayout(equip_group)
+        equip_form.setSpacing(8)
+
+        self.mark_edit = QLineEdit()
+        self.mark_edit.setPlaceholderText("Up to 4 letters (e.g. BNSF, UP, TTX)")
+        self.mark_edit.setMaxLength(4)
+        self.mark_edit.setValidator(
+            QRegularExpressionValidator(QRegularExpression(r"[A-Za-z]{0,4}"), self.mark_edit)
+        )
+        self.mark_edit.setClearButtonEnabled(True)
+        self.mark_edit.textChanged.connect(self._on_mark_changed)
+        self.mark_edit.returnPressed.connect(self._on_enter_pressed)
+        equip_form.addRow("Reporting Mark:", self.mark_edit)
+
+        self.number_edit = QLineEdit()
+        self.number_edit.setPlaceholderText("e.g. 1234")
+        self.number_edit.setClearButtonEnabled(True)
+        self.number_edit.textChanged.connect(self._update_preview)
+        self.number_edit.returnPressed.connect(self._on_enter_pressed)
+        equip_form.addRow("Car Number:", self.number_edit)
+
+        detect_row = QHBoxLayout()
+        self.detect_btn = QPushButton("Detect with Gemini (Ctrl+D)")
+        self.detect_btn.clicked.connect(self.run_gemini_detection)
+        detect_row.addWidget(self.detect_btn)
+        equip_form.addRow("", detect_row)
+
+        self.gemini_status_label = QLabel("")
+        self.gemini_status_label.setWordWrap(True)
+        self.gemini_status_label.setStyleSheet("color: #6b7280; font-size: 11px;")
+        equip_form.addRow("", self.gemini_status_label)
+
+        right_layout.addWidget(equip_group)
+
+        # --- Location ---
+        loc_group = QGroupBox("Location")
+        loc_form = QFormLayout(loc_group)
+        loc_form.setSpacing(8)
+
+        self.city_edit = QLineEdit()
+        self.city_edit.setPlaceholderText("e.g. Omaha")
+        self.city_edit.setClearButtonEnabled(True)
+        self.city_edit.textChanged.connect(self._update_preview)
+        self.city_edit.returnPressed.connect(self._on_enter_pressed)
+        loc_form.addRow("City:", self.city_edit)
+
+        self.state_edit = QLineEdit()
+        self.state_edit.setPlaceholderText("e.g. NE, ON")
+        self.state_edit.setClearButtonEnabled(True)
+        self.state_edit.textChanged.connect(self._update_preview)
+        self.state_edit.returnPressed.connect(self._on_enter_pressed)
+        loc_form.addRow("State / Prov:", self.state_edit)
+
+        self.country_edit = QLineEdit()
+        self.country_edit.setPlaceholderText("ISO 3166 code, e.g. US, CA, GB, DE")
+        self.country_edit.setClearButtonEnabled(True)
+        self.country_edit.textChanged.connect(self._on_country_changed)
+        self.country_edit.returnPressed.connect(self._on_enter_pressed)
+        loc_form.addRow("Country:", self.country_edit)
+
+        gps_row = QHBoxLayout()
+        self.gps_status_label = QLabel("No GPS in EXIF")
+        self.gps_status_label.setStyleSheet("color: #6b7280; font-size: 11px;")
+        self.gps_status_label.setWordWrap(True)
+        self.apply_gps_btn = QPushButton("Use EXIF GPS")
+        self.apply_gps_btn.setEnabled(False)
+        self.apply_gps_btn.clicked.connect(self._apply_cached_geocode)
+        gps_row.addWidget(self.gps_status_label, 1)
+        gps_row.addWidget(self.apply_gps_btn)
+        loc_form.addRow("", gps_row)
+
+        self.sticky_location_check = QCheckBox(
+            "Carry over location when next photo has no GPS"
+        )
+        self.sticky_location_check.setChecked(True)
+        loc_form.addRow("", self.sticky_location_check)
+
+        right_layout.addWidget(loc_group)
+
+        # --- Date ---
+        date_group = QGroupBox("Photo Date")
+        date_form = QFormLayout(date_group)
+        date_form.setSpacing(8)
+
+        date_row = QHBoxLayout()
+        self.include_date_check = QCheckBox("Use date")
+        self.include_date_check.setChecked(True)
+        self.include_date_check.toggled.connect(self._on_include_date_toggled)
+
+        self.date_edit = QDateEdit()
+        self.date_edit.setCalendarPopup(True)
+        self.date_edit.setDisplayFormat("d-MMM-yyyy")
+        self.date_edit.setDate(QDate.currentDate())
+        self.date_edit.dateChanged.connect(self._update_preview)
+
+        date_row.addWidget(self.include_date_check)
+        date_row.addWidget(self.date_edit, 1)
+        date_form.addRow("Date:", date_row)
+
+        self.date_status_label = QLabel("No EXIF date")
+        self.date_status_label.setStyleSheet("color: #6b7280; font-size: 11px;")
+        date_form.addRow("", self.date_status_label)
+
+        self.sticky_date_check = QCheckBox("Carry over date when next photo has no EXIF date")
+        self.sticky_date_check.setChecked(True)
+        date_form.addRow("", self.sticky_date_check)
+
+        right_layout.addWidget(date_group)
+
+        # --- Output Filename Preview ---
+        preview_group = QGroupBox("New Filename Preview")
+        preview_layout = QVBoxLayout(preview_group)
+        preview_layout.setSpacing(4)
+
+        self.preview_label = QLabel("—")
+        self.preview_label.setWordWrap(True)
+        self.preview_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.preview_label.setStyleSheet(
+            "font-family: Consolas, 'JetBrains Mono', 'DejaVu Sans Mono', monospace; "
+            "font-size: 12px; font-weight: 600; padding: 8px; "
+            "background: #1e293b; color: #e2e8f0; border-radius: 5px;"
+        )
+        preview_layout.addWidget(self.preview_label)
+
+        self.preview_note_label = QLabel("")
+        self.preview_note_label.setWordWrap(True)
+        self.preview_note_label.setStyleSheet("color: #6b7280; font-size: 11px;")
+        preview_layout.addWidget(self.preview_note_label)
+
+        right_layout.addWidget(preview_group)
+        right_layout.addStretch(1)
+
+        right_scroll.setWidget(right_container)
+
+        self.splitter.addWidget(left_panel)
+        self.splitter.addWidget(right_scroll)
+        self.splitter.setStretchFactor(0, 3)
+        self.splitter.setStretchFactor(1, 1)
+        self.splitter.setSizes([840, 400])
+        outer.addWidget(self.splitter, 1)
+
+        # --- Bottom navigation & action bar ---
+        bottom_bar = QHBoxLayout()
+        bottom_bar.setSpacing(8)
+
+        self.prev_btn = QPushButton("◀ Previous")
+        self.prev_btn.setToolTip("Previous image (Alt+Left or PgUp)")
+        self.prev_btn.clicked.connect(self.go_previous)
+
+        self.next_btn = QPushButton("Next ▶")
+        self.next_btn.setToolTip("Next image (Alt+Right or PgDown)")
+        self.next_btn.clicked.connect(self.go_next)
+
+        self.copy_prev_btn = QPushButton("Copy Previous Loc/Date")
+        self.copy_prev_btn.setToolTip("Copy location and date from the last photo")
+        self.copy_prev_btn.clicked.connect(self._copy_previous_context)
+
+        self.undo_btn = QPushButton("Undo Rename")
+        self.undo_btn.setToolTip("Undo the last file rename (Ctrl+Z)")
+        self.undo_btn.setEnabled(False)
+        self.undo_btn.clicked.connect(self.undo_last_rename)
+
+        self.auto_advance_check = QCheckBox("Auto-advance")
+        self.auto_advance_check.setChecked(self._auto_advance)
+        self.auto_advance_check.toggled.connect(self._on_auto_advance_toggled)
+
+        self.rename_btn = QPushButton("Rename")
+        self.rename_btn.setMinimumWidth(140)
+        self.rename_btn.setMinimumHeight(34)
+        self.rename_btn.setToolTip("Rename current image (Ctrl+Enter or Enter in a field)")
+        self.rename_btn.setStyleSheet(
+            "QPushButton { background-color: #2563eb; color: white; font-weight: 700; "
+            "border-radius: 5px; padding: 6px 18px; }"
+            "QPushButton:hover { background-color: #1d4ed8; }"
+            "QPushButton:disabled { background-color: #4b5563; color: #9ca3af; }"
+        )
+        self.rename_btn.clicked.connect(self.rename_current_image)
+
+        bottom_bar.addWidget(self.prev_btn)
+        bottom_bar.addWidget(self.next_btn)
+        bottom_bar.addWidget(self.copy_prev_btn)
+        bottom_bar.addStretch(1)
+        bottom_bar.addWidget(self.undo_btn)
+        bottom_bar.addWidget(self.auto_advance_check)
+        bottom_bar.addWidget(self.rename_btn)
+        outer.addLayout(bottom_bar)
+
+        self.setStatusBar(QStatusBar())
+        self.statusBar().showMessage("Ready — open a folder of JPEGs to begin.")
+
+    def _build_shortcuts(self) -> None:
+        QShortcut(QKeySequence("Alt+Left"), self, activated=self.go_previous)
+        QShortcut(QKeySequence("PgUp"), self, activated=self.go_previous)
+        QShortcut(QKeySequence("Alt+Right"), self, activated=self.go_next)
+        QShortcut(QKeySequence("PgDown"), self, activated=self.go_next)
+        QShortcut(QKeySequence("Ctrl+Return"), self, activated=self.rename_current_image)
+        QShortcut(QKeySequence("Ctrl+Enter"), self, activated=self.rename_current_image)
+
+    # ------------------------------------------------------------------
+    # Settings & Window Persistence
+    # ------------------------------------------------------------------
+
+    def _restore_window_state(self) -> None:
+        geom = self._settings.value("window/geometry")
+        if geom is not None:
+            self.restoreGeometry(geom)
+        split_state = self._settings.value("window/splitter")
+        if split_state is not None:
+            self.splitter.restoreState(split_state)
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self._settings.setValue("window/geometry", self.saveGeometry())
+        self._settings.setValue("window/splitter", self.splitter.saveState())
+        self._settings.setValue("viewer/zoom_mode", self.viewer.zoom_mode)
+        self._settings.setValue("workflow/auto_advance", self._auto_advance)
+        self._settings.sync()
+
+        # Wait briefly for any running background threads to finish cleanly
+        for worker in list(self._active_workers):
+            if worker.isRunning():
+                worker.wait(3000)
+
+        super().closeEvent(event)
+
+    def open_settings(self) -> None:
+        dlg = SettingsDialog(
+            api_key=self._api_key,
+            gemini_model=self._gemini_model,
+            loupe_diameter=self._loupe_diameter,
+            auto_advance=self._auto_advance,
+            config_file=self._settings.fileName(),
+            parent=self,
+        )
+        if dlg.exec() == SettingsDialog.DialogCode.Accepted:
+            vals = dlg.values()
+            self._api_key = str(vals["api_key"])
+            self._gemini_model = str(vals["gemini_model"])
+            self._loupe_diameter = int(vals["loupe_diameter"])
+            self._auto_advance = bool(vals["auto_advance"])
+
+            self._settings.setValue("gemini/api_key", self._api_key)
+            self._settings.setValue("gemini/model", self._gemini_model)
+            self._settings.setValue("viewer/loupe_diameter", self._loupe_diameter)
+            self._settings.setValue("workflow/auto_advance", self._auto_advance)
+            self._settings.sync()
+
+            self.viewer.set_loupe_diameter(self._loupe_diameter)
+            self.auto_advance_check.setChecked(self._auto_advance)
+            self._update_preview()
+            self.statusBar().showMessage("Settings saved.", 3000)
+
+    def show_about_dialog(self) -> None:
+        QMessageBox.about(
+            self,
+            "About RailARC Buddy",
+            (
+                f"<h3>RailARC Buddy {__version__}</h3>"
+                "<p>Cross-platform railroad equipment roster photo renamer.</p>"
+                f"<p>Copyright &copy; 2026 {__author__.replace('<', '&lt;').replace('>', '&gt;')}</p>"
+                f"<p>Licensed under the GNU General Public License v3.0 or later ({__license__}). "
+                "This program comes with ABSOLUTELY NO WARRANTY; see the LICENSE file for details.</p>"
+            ),
+        )
+
+    # ------------------------------------------------------------------
+    # Directory & Image Navigation
+    # ------------------------------------------------------------------
+
+    def choose_directory(self) -> None:
+        start_dir = (
+            str(self._directory)
+            if self._directory and self._directory.is_dir()
+            else str(self._settings.value("last_directory", str(Path.home())))
+        )
+        chosen = QFileDialog.getExistingDirectory(
+            self,
+            "Select Railroad Photo Directory",
+            start_dir,
+        )
+        if chosen:
+            self.load_directory(Path(chosen))
+
+    def load_directory(self, directory: Path) -> None:
+        if not directory.is_dir():
+            return
+        self._directory = directory
+        self._settings.setValue("last_directory", str(directory))
+        self._images = list_jpeg_files(directory)
+        self._undo_stack.clear()
+        self._update_undo_controls()
+
+        self.folder_label.setText(str(directory))
+        if not self._images:
+            self._current_index = -1
+            self.viewer.clear(f"No .jpg or .jpeg images found in:\n{directory}")
+            self.filename_label.setText("—")
+            self.image_meta_label.setText("")
+            self.renamed_badge.setVisible(False)
+            self.statusBar().showMessage("No JPEG images found in selected folder.")
+            self._refresh_ui_state()
+            return
+
+        self._show_image(0)
+        self.statusBar().showMessage(
+            f"Loaded {len(self._images)} JPEG image(s) from {directory.name}.",
+            4000,
+        )
+
+    def reload_directory(self) -> None:
+        if not self._directory or not self._directory.is_dir():
+            return
+        current_path = self.current_image_path()
+        self._images = list_jpeg_files(self._directory)
+        if not self._images:
+            self._current_index = -1
+            self.viewer.clear("No .jpg or .jpeg images remain in this folder.")
+            self._refresh_ui_state()
+            return
+        if current_path in self._images:
+            self._show_image(self._images.index(current_path))
+        else:
+            self._show_image(min(self._current_index, len(self._images) - 1))
+
+    def current_image_path(self) -> Path | None:
+        if 0 <= self._current_index < len(self._images):
+            return self._images[self._current_index]
+        return None
+
+    def _remember_current_context(self) -> None:
+        """Save non-empty location/date so next photo can carry them over if needed."""
+        city = self.city_edit.text().strip()
+        state = self.state_edit.text().strip()
+        country = self.country_edit.text().strip()
+        if city or state or country:
+            self._last_location = (city, state, country)
+        if self.include_date_check.isChecked():
+            qd = self.date_edit.date()
+            self._last_date = date(qd.year(), qd.month(), qd.day())
+
+    def go_previous(self) -> None:
+        if self._current_index > 0:
+            self._remember_current_context()
+            self._show_image(self._current_index - 1)
+
+    def go_next(self) -> None:
+        if 0 <= self._current_index < len(self._images) - 1:
+            self._remember_current_context()
+            self._show_image(self._current_index + 1)
+
+    def _show_image(self, index: int) -> None:
+        self._current_index = index
+        image_path = self._images[index]
+
+        self.viewer.load_image(image_path)
+        w, h = self.viewer.image_dimensions
+
+        self.filename_label.setText(image_path.name)
+        self.counter_label.setText(f"{index + 1} / {len(self._images)}")
+
+        # Extract EXIF synchronously (very fast on local JPEGs)
+        self._current_exif = extract_exif_info(image_path)
+        self._current_geocode = None
+        self.apply_gps_btn.setEnabled(False)
+
+        meta_bits: list[str] = []
+        if w and h:
+            meta_bits.append(f"{w}×{h}")
+        if self._current_exif.camera_model:
+            meta_bits.append(self._current_exif.camera_model)
+        self.image_meta_label.setText("  •  ".join(meta_bits))
+
+        # Check if file is already in RailARC Buddy format
+        parsed_existing = parse_existing_filename(image_path)
+        self.renamed_badge.setVisible(parsed_existing is not None)
+
+        self._updating_fields = True
+        try:
+            self.gemini_status_label.setText("")
+            self.detect_btn.setEnabled(True)
+            self.detect_btn.setText("Detect with Gemini (Ctrl+D)")
+
+            if parsed_existing is not None:
+                self.mark_edit.setText(parsed_existing.reporting_mark)
+                self.number_edit.setText(parsed_existing.car_number)
+            else:
+                self.mark_edit.clear()
+                self.number_edit.clear()
+
+            # Location initialization
+            if parsed_existing and (
+                parsed_existing.city or parsed_existing.state or parsed_existing.country
+            ):
+                self.city_edit.setText(parsed_existing.city)
+                self.state_edit.setText(parsed_existing.state)
+                self.country_edit.setText(parsed_existing.country)
+            elif self._current_exif.has_gps:
+                # Clear while async reverse geocoder resolves, unless user edits first
+                self.city_edit.clear()
+                self.state_edit.clear()
+                self.country_edit.clear()
+            elif self.sticky_location_check.isChecked() and any(self._last_location):
+                self.city_edit.setText(self._last_location[0])
+                self.state_edit.setText(self._last_location[1])
+                self.country_edit.setText(self._last_location[2])
+            else:
+                self.city_edit.clear()
+                self.state_edit.clear()
+                self.country_edit.clear()
+
+            # Date initialization
+            if self._current_exif.photo_date is not None:
+                d = self._current_exif.photo_date
+                self.include_date_check.setChecked(True)
+                self.date_edit.setEnabled(True)
+                self.date_edit.setDate(QDate(d.year, d.month, d.day))
+                self.date_status_label.setText(f"From {self._current_exif.date_source}")
+            elif parsed_existing and parsed_existing.photo_date is not None:
+                d = parsed_existing.photo_date
+                self.include_date_check.setChecked(True)
+                self.date_edit.setEnabled(True)
+                self.date_edit.setDate(QDate(d.year, d.month, d.day))
+                self.date_status_label.setText("Parsed from existing filename")
+            elif self.sticky_date_check.isChecked() and self._last_date is not None:
+                d = self._last_date
+                self.include_date_check.setChecked(True)
+                self.date_edit.setEnabled(True)
+                self.date_edit.setDate(QDate(d.year, d.month, d.day))
+                self.date_status_label.setText("No EXIF date (carried over)")
+            else:
+                self.include_date_check.setChecked(False)
+                self.date_edit.setEnabled(False)
+                self.date_status_label.setText("No EXIF date found")
+        finally:
+            self._updating_fields = False
+
+        # Trigger background reverse geocoding if GPS is present
+        if self._current_exif.has_gps:
+            lat = self._current_exif.latitude
+            lon = self._current_exif.longitude
+            assert lat is not None and lon is not None
+            self.gps_status_label.setText(f"GPS: {lat:.4f}, {lon:.4f} (looking up...)")
+            self._start_geocode_worker(image_path, lat, lon, auto_fill=(parsed_existing is None))
+        else:
+            self.gps_status_label.setText("No GPS coordinates in EXIF")
+
+        self._refresh_ui_state()
+        self._update_preview()
+        self.mark_edit.setFocus()
+        self.mark_edit.selectAll()
+
+    # ------------------------------------------------------------------
+    # Background Workers (Reverse Geocode & Gemini)
+    # ------------------------------------------------------------------
+
+    def _register_worker(self, worker) -> None:
+        self._active_workers.add(worker)
+        worker.finished.connect(lambda: self._active_workers.discard(worker))
+        worker.finished.connect(worker.deleteLater)
+
+    def _start_geocode_worker(
+        self,
+        image_path: Path,
+        lat: float,
+        lon: float,
+        *,
+        auto_fill: bool,
+    ) -> None:
+        self._request_counter += 1
+        req_id = self._request_counter
+        self._active_geocode_request_id = req_id
+
+        worker = GeocodeWorker(req_id, image_path, lat, lon, parent=self)
+        worker.finished_geocode.connect(
+            lambda rid, path, res: self._on_geocode_finished(rid, path, res, auto_fill)
+        )
+        worker.failed_geocode.connect(self._on_geocode_failed)
+        self._register_worker(worker)
+        worker.start()
+
+    def _on_geocode_finished(
+        self,
+        request_id: int,
+        image_path: Path,
+        result: GeocodeResult | None,
+        auto_fill: bool,
+    ) -> None:
+        if request_id != self._active_geocode_request_id:
+            return
+        if self.current_image_path() != image_path:
+            return
+
+        self._current_geocode = result
+        lat = self._current_exif.latitude
+        lon = self._current_exif.longitude
+        coords = f"{lat:.4f}, {lon:.4f}" if lat is not None and lon is not None else ""
+
+        if result is None:
+            self.gps_status_label.setText(f"GPS: {coords} (no match)")
+            self.apply_gps_btn.setEnabled(False)
+            return
+
+        loc_summary = ", ".join(p for p in (result.city, result.state, result.country) if p)
+        self.gps_status_label.setText(f"GPS: {coords} → {loc_summary}")
+        self.apply_gps_btn.setEnabled(True)
+
+        # Populate only if fields are still empty so we don't clobber manual edits
+        if auto_fill and not (
+            self.city_edit.text().strip()
+            or self.state_edit.text().strip()
+            or self.country_edit.text().strip()
+        ):
+            self._apply_cached_geocode()
+
+    def _on_geocode_failed(self, request_id: int, image_path: Path, error: str) -> None:
+        if request_id != self._active_geocode_request_id:
+            return
+        if self.current_image_path() != image_path:
+            return
+        self.gps_status_label.setText(f"GPS lookup failed: {error}")
+
+    def _apply_cached_geocode(self) -> None:
+        if self._current_geocode is None:
+            return
+        self._updating_fields = True
+        try:
+            self.city_edit.setText(self._current_geocode.city)
+            self.state_edit.setText(self._current_geocode.state)
+            self.country_edit.setText(self._current_geocode.country)
+        finally:
+            self._updating_fields = False
+        self._update_preview()
+
+    def run_gemini_detection(self) -> None:
+        image_path = self.current_image_path()
+        if image_path is None:
+            return
+
+        if not resolve_api_key(self._api_key):
+            QMessageBox.information(
+                self,
+                "Gemini API Key Needed",
+                "Set the GEMINI_API_KEY environment variable or enter your key in "
+                "File → Settings to use automatic reporting-mark detection.",
+            )
+            return
+
+        self._request_counter += 1
+        req_id = self._request_counter
+        self._active_gemini_request_id = req_id
+
+        self.detect_btn.setEnabled(False)
+        self.detect_btn.setText("Detecting with Gemini...")
+        self.gemini_status_label.setStyleSheet("color: #60a5fa; font-size: 11px;")
+        self.gemini_status_label.setText(f"Sending image to {self._gemini_model}...")
+
+        worker = GeminiWorker(
+            req_id,
+            image_path,
+            api_key=self._api_key,
+            model=self._gemini_model,
+            parent=self,
+        )
+        worker.finished_detect.connect(self._on_gemini_finished)
+        worker.failed_detect.connect(self._on_gemini_failed)
+        self._register_worker(worker)
+        worker.start()
+
+    def _on_gemini_finished(
+        self,
+        request_id: int,
+        image_path: Path,
+        result: DetectionResult,
+    ) -> None:
+        if request_id != self._active_gemini_request_id:
+            return
+        if self.current_image_path() != image_path:
+            return
+
+        self.detect_btn.setEnabled(True)
+        self.detect_btn.setText("Detect with Gemini (Ctrl+D)")
+
+        self._updating_fields = True
+        try:
+            if result.reporting_mark:
+                self.mark_edit.setText(result.reporting_mark)
+            if result.car_number:
+                self.number_edit.setText(result.car_number)
+        finally:
+            self._updating_fields = False
+
+        self._update_preview()
+
+        conf_colors = {
+            "high": "#16a34a",
+            "medium": "#d97706",
+            "low": "#dc2626",
+        }
+        color = conf_colors.get(result.confidence, "#6b7280")
+        self.gemini_status_label.setStyleSheet(f"color: {color}; font-size: 11px;")
+        summary = f"Confidence: {result.confidence}"
+        if result.notes:
+            summary = f"{summary} — {result.notes}"
+        self.gemini_status_label.setText(summary)
+        self.statusBar().showMessage(
+            f"Gemini detected {result.reporting_mark or '?'} {result.car_number or '?'}.",
+            4000,
+        )
+
+    def _on_gemini_failed(self, request_id: int, image_path: Path, error: str) -> None:
+        if request_id != self._active_gemini_request_id:
+            return
+        if self.current_image_path() != image_path:
+            return
+
+        self.detect_btn.setEnabled(True)
+        self.detect_btn.setText("Detect with Gemini (Ctrl+D)")
+        self.gemini_status_label.setStyleSheet("color: #dc2626; font-size: 11px;")
+        self.gemini_status_label.setText(f"Detection failed: {error}")
+
+    # ------------------------------------------------------------------
+    # Form Helpers & Filename Preview
+    # ------------------------------------------------------------------
+
+    def _on_zoom_mode_changed(self) -> None:
+        mode = str(self.zoom_mode_combo.currentData() or "loupe")
+        self.viewer.set_zoom_mode(mode)
+
+    def _on_auto_advance_toggled(self, checked: bool) -> None:
+        self._auto_advance = checked
+
+    def _on_include_date_toggled(self, checked: bool) -> None:
+        self.date_edit.setEnabled(checked)
+        self._update_preview()
+
+    def _on_mark_changed(self, text: str) -> None:
+        cleaned = normalize_reporting_mark(text)
+        if text != cleaned:
+            cursor = min(self.mark_edit.cursorPosition(), len(cleaned))
+            self.mark_edit.blockSignals(True)
+            self.mark_edit.setText(cleaned)
+            self.mark_edit.setCursorPosition(cursor)
+            self.mark_edit.blockSignals(False)
+        self._update_preview()
+
+    def _on_country_changed(self, text: str) -> None:
+        upper = text.upper()
+        if text != upper:
+            cursor = self.country_edit.cursorPosition()
+            self.country_edit.blockSignals(True)
+            self.country_edit.setText(upper)
+            self.country_edit.setCursorPosition(cursor)
+            self.country_edit.blockSignals(False)
+        self._update_preview()
+
+    def _on_enter_pressed(self) -> None:
+        if self.rename_btn.isEnabled():
+            self.rename_current_image()
+
+    def _copy_previous_context(self) -> None:
+        if not any(self._last_location) and self._last_date is None:
+            self.statusBar().showMessage("No previous location or date to copy yet.", 3000)
+            return
+        self._updating_fields = True
+        try:
+            if any(self._last_location):
+                self.city_edit.setText(self._last_location[0])
+                self.state_edit.setText(self._last_location[1])
+                self.country_edit.setText(self._last_location[2])
+            if self._last_date is not None:
+                self.include_date_check.setChecked(True)
+                self.date_edit.setEnabled(True)
+                self.date_edit.setDate(
+                    QDate(self._last_date.year, self._last_date.month, self._last_date.day)
+                )
+        finally:
+            self._updating_fields = False
+        self._update_preview()
+
+    def current_metadata(self) -> PhotoMetadata:
+        photo_date: date | None = None
+        if self.include_date_check.isChecked():
+            qd = self.date_edit.date()
+            photo_date = date(qd.year(), qd.month(), qd.day())
+
+        return PhotoMetadata(
+            reporting_mark=self.mark_edit.text().strip(),
+            car_number=self.number_edit.text().strip(),
+            city=self.city_edit.text().strip(),
+            state=self.state_edit.text().strip(),
+            country=self.country_edit.text().strip(),
+            photo_date=photo_date,
+        )
+
+    def _update_preview(self) -> None:
+        if self._updating_fields:
+            return
+
+        current_path = self.current_image_path()
+        if current_path is None or self._directory is None:
+            self.preview_label.setText("—")
+            self.preview_note_label.setText("")
+            self.rename_btn.setEnabled(False)
+            return
+
+        meta = self.current_metadata()
+        if not meta.reporting_mark or not meta.car_number:
+            self.preview_label.setText("Enter reporting mark and car number")
+            self.preview_note_label.setText("")
+            self.rename_btn.setEnabled(False)
+            return
+
+        target = resolve_target_path(
+            self._directory,
+            meta,
+            current_path=current_path,
+        )
+        if target is None:
+            self.preview_label.setText("—")
+            self.preview_note_label.setText("")
+            self.rename_btn.setEnabled(False)
+            return
+
+        self.preview_label.setText(target.name)
+
+        if target.name == current_path.name:
+            self.preview_note_label.setText("Current file already has this exact name.")
+            self.rename_btn.setEnabled(False)
+            return
+
+        seq_str = target.stem.rsplit("-", 1)[-1]
+        if seq_str != "000":
+            self.preview_note_label.setText(
+                f"Sequence incremented to -{seq_str} to avoid colliding with existing photo(s)."
+            )
+        else:
+            self.preview_note_label.setText("")
+
+        self.rename_btn.setEnabled(True)
+
+    # ------------------------------------------------------------------
+    # Rename & Undo
+    # ------------------------------------------------------------------
+
+    def rename_current_image(self) -> None:
+        current_path = self.current_image_path()
+        if current_path is None or self._directory is None:
+            return
+
+        meta = self.current_metadata()
+        if not meta.reporting_mark or not meta.car_number:
+            QMessageBox.warning(
+                self,
+                "Missing Fields",
+                "Please enter both Reporting Mark and Car Number before renaming.",
+            )
+            return
+
+        # Re-resolve right before renaming to guarantee no collision
+        target = resolve_target_path(
+            self._directory,
+            meta,
+            current_path=current_path,
+        )
+        if target is None or target.name == current_path.name:
+            return
+
+        # Safety check: never overwrite a distinct existing file
+        if target.exists() and target.name.lower() != current_path.name.lower():
+            QMessageBox.critical(
+                self,
+                "Collision Error",
+                f"Target file already exists:\n{target.name}",
+            )
+            return
+
+        try:
+            current_path.rename(target)
+        except OSError as exc:
+            QMessageBox.critical(
+                self,
+                "Rename Failed",
+                f"Could not rename file:\n{exc}",
+            )
+            return
+
+        self._remember_current_context()
+        self._images[self._current_index] = target
+        self._undo_stack.append(
+            RenameRecord(
+                old_path=current_path,
+                new_path=target,
+                image_index=self._current_index,
+            )
+        )
+        self._update_undo_controls()
+
+        self.filename_label.setText(target.name)
+        self.renamed_badge.setVisible(True)
+        self.statusBar().showMessage(f"Renamed {current_path.name} → {target.name}", 5000)
+
+        if self._auto_advance and self._current_index < len(self._images) - 1:
+            self._show_image(self._current_index + 1)
+        else:
+            self._update_preview()
+
+    def undo_last_rename(self) -> None:
+        if not self._undo_stack:
+            return
+        record = self._undo_stack.pop()
+        self._update_undo_controls()
+
+        if not record.new_path.exists():
+            QMessageBox.warning(
+                self,
+                "Cannot Undo",
+                f"File no longer exists:\n{record.new_path.name}",
+            )
+            return
+
+        if (
+            record.old_path.exists()
+            and record.old_path.name.lower() != record.new_path.name.lower()
+        ):
+            QMessageBox.warning(
+                self,
+                "Cannot Undo",
+                f"Original filename is now occupied:\n{record.old_path.name}",
+            )
+            return
+
+        try:
+            record.new_path.rename(record.old_path)
+        except OSError as exc:
+            QMessageBox.critical(self, "Undo Failed", f"Could not restore filename:\n{exc}")
+            return
+
+        if 0 <= record.image_index < len(self._images):
+            self._images[record.image_index] = record.old_path
+            self._show_image(record.image_index)
+        self.statusBar().showMessage(
+            f"Undid rename: {record.new_path.name} → {record.old_path.name}",
+            5000,
+        )
+
+    def _update_undo_controls(self) -> None:
+        has_undo = bool(self._undo_stack)
+        self.undo_btn.setEnabled(has_undo)
+        self._undo_action.setEnabled(has_undo)
+
+    def _refresh_ui_state(self) -> None:
+        has_images = bool(self._images) and self._current_index >= 0
+        self.prev_btn.setEnabled(has_images and self._current_index > 0)
+        self.next_btn.setEnabled(has_images and self._current_index < len(self._images) - 1)
+        self.detect_btn.setEnabled(has_images)
+        self.copy_prev_btn.setEnabled(has_images)
+        if not has_images:
+            self.counter_label.setText("0 / 0")
+            self.rename_btn.setEnabled(False)

@@ -1,0 +1,65 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Nathan Holmes <maverick@drgw.net>
+"""Data models for RailARC Buddy."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import date
+from pathlib import Path
+
+
+@dataclass
+class PhotoMetadata:
+    """User-editable metadata used to build the roster photo filename."""
+
+    reporting_mark: str = ""
+    car_number: str = ""
+    city: str = ""
+    state: str = ""
+    country: str = ""
+    photo_date: date | None = None
+
+
+@dataclass
+class ExifInfo:
+    """Extracted EXIF date, GPS, and camera metadata from a JPEG."""
+
+    photo_date: date | None = None
+    date_source: str = ""
+    latitude: float | None = None
+    longitude: float | None = None
+    camera_model: str = ""
+
+    @property
+    def has_gps(self) -> bool:
+        return self.latitude is not None and self.longitude is not None
+
+
+@dataclass
+class GeocodeResult:
+    """Reverse-geocoded city, state/province, and country."""
+
+    city: str
+    state: str
+    country: str
+    raw_admin1: str = ""
+
+
+@dataclass
+class DetectionResult:
+    """Reporting mark and car number detected by Gemini."""
+
+    reporting_mark: str
+    car_number: str
+    confidence: str = "medium"
+    notes: str = ""
+
+
+@dataclass
+class RenameRecord:
+    """Record of a completed rename operation to support Undo."""
+
+    old_path: Path
+    new_path: Path
+    image_index: int
