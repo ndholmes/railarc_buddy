@@ -15,7 +15,7 @@ Cross-platform (Windows & Linux) PySide6 desktop application for renaming railro
 - **EXIF Date & Offline Reverse Geocoding**: Automatically extracts capture date (`DateTimeOriginal` / `DateTimeDigitized` / `DateTime`) and GPS coordinates from EXIF, resolving city/state/country offline via `reverse_geocoder`.
 - **Optional CSV GPS Track Fallback**: In **File → Settings**, point to a headerless CSV track log (`unix_timestamp, latitude, longitude, ...`) so photos without EXIF GPS automatically interpolate their coordinates from the photo's EXIF timestamp (honoring EXIF `OffsetTimeOriginal` or a configurable camera timezone, with a configurable max gap limit).
 - **Gemini Reporting Mark Detection**: Click **Detect with Gemini** (`Ctrl+D`) to send the current photo to Gemini and populate the reporting mark and car number automatically.
-- **Fast Batch Workflow**: Carry-over toggles for Location and Date (helpful when a camera lacks GPS), live filename preview, auto-advance after rename, and **Undo Last Rename** (`Ctrl+Z`).
+- **Fast Batch Workflow**: **Lock current location** toggle (preserves City/State/Country with a red locked warning while still displaying what EXIF/CSV GPS resolves to), carry-over toggles for Location and Date, live filename preview, auto-advance after rename, and **Undo Last Rename** (`Ctrl+Z`).
 
 ## Setup
 

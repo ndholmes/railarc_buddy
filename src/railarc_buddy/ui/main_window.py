@@ -325,6 +325,25 @@ class MainWindow(QMainWindow):
         gps_row.addWidget(self.apply_gps_btn)
         loc_form.addRow("", gps_row)
 
+        self.location_locked_warning = QLabel("Location locked — keeping current City / State / Country")
+        self.location_locked_warning.setStyleSheet(
+            "color: #dc2626; font-size: 11px; font-weight: 700;"
+        )
+        self.location_locked_warning.setWordWrap(True)
+        self.location_locked_warning.setVisible(False)
+        loc_form.addRow("", self.location_locked_warning)
+
+        self.lock_location_check = QCheckBox(
+            "Lock current location (keep City / State / Country)"
+        )
+        self.lock_location_check.setToolTip(
+            "Preserve the current City / State / Country across subsequent photos. "
+            "GPS coordinates and resolved place names are still shown above for reference."
+        )
+        self.lock_location_check.setChecked(False)
+        self.lock_location_check.toggled.connect(self._on_lock_location_toggled)
+        loc_form.addRow("", self.lock_location_check)
+
         self.sticky_location_check = QCheckBox(
             "Carry over location when next photo has no GPS"
         )
@@ -594,11 +613,24 @@ class MainWindow(QMainWindow):
             self._refresh_ui_state()
             return
 
-        self._show_image(0)
-        self.statusBar().showMessage(
-            f"Loaded {len(self._images)} JPEG image(s) from {directory.name}.",
-            4000,
+        first_unrenamed = next(
+            (i for i, path in enumerate(self._images) if parse_existing_filename(path) is None),
+            None,
         )
+        start_index = first_unrenamed if first_unrenamed is not None else 0
+        self._show_image(start_index)
+
+        total = len(self._images)
+        if first_unrenamed is None:
+            msg = f"Loaded {total} JPEG image(s) from {directory.name} (all already renamed)."
+        elif start_index > 0:
+            msg = (
+                f"Loaded {total} JPEG image(s) from {directory.name} — "
+                f"starting at first unrenamed image ({start_index + 1}/{total})."
+            )
+        else:
+            msg = f"Loaded {total} JPEG image(s) from {directory.name}."
+        self.statusBar().showMessage(msg, 4000)
 
     def reload_directory(self) -> None:
         if not self._directory or not self._directory.is_dir():
@@ -670,8 +702,10 @@ class MainWindow(QMainWindow):
         parsed_existing = parse_existing_filename(image_path)
         self.renamed_badge.setVisible(parsed_existing is not None)
 
+        location_locked = self.lock_location_check.isChecked()
         can_try_csv_gps = (
-            not self._current_exif.has_gps
+            not location_locked
+            and not self._current_exif.has_gps
             and self._gps_csv_enabled
             and bool(self._gps_csv_path.strip())
             and self._current_exif.photo_datetime is not None
@@ -691,7 +725,10 @@ class MainWindow(QMainWindow):
                 self.number_edit.clear()
 
             # Location initialization
-            if parsed_existing and (
+            if location_locked:
+                # Preserve current City / State / Country untouched
+                pass
+            elif parsed_existing and (
                 parsed_existing.city or parsed_existing.state or parsed_existing.country
             ):
                 self.city_edit.setText(parsed_existing.city)
@@ -738,10 +775,11 @@ class MainWindow(QMainWindow):
             self._updating_fields = False
 
         # Trigger background reverse geocoding (EXIF GPS first, optional CSV track fallback)
+        # Even when location is locked, resolve coordinates for display without overwriting fields
         self._start_gps_lookup_for_current_image(
             image_path,
             parsed_existing=parsed_existing,
-            allow_sticky_fallback=(parsed_existing is None),
+            allow_sticky_fallback=(parsed_existing is None and not location_locked),
         )
 
         self._refresh_ui_state()
@@ -762,6 +800,8 @@ class MainWindow(QMainWindow):
         self.apply_gps_btn.setEnabled(False)
         self.gps_status_label.setToolTip("")
 
+        auto_fill = parsed_existing is None and not self.lock_location_check.isChecked()
+
         if self._current_exif.has_gps:
             lat = self._current_exif.latitude
             lon = self._current_exif.longitude
@@ -770,7 +810,7 @@ class MainWindow(QMainWindow):
             self._current_gps_source = "EXIF"
             self.apply_gps_btn.setText("Use EXIF GPS")
             self.gps_status_label.setText(f"EXIF GPS: {lat:.4f}, {lon:.4f} (looking up...)")
-            self._start_geocode_worker(image_path, lat, lon, auto_fill=(parsed_existing is None))
+            self._start_geocode_worker(image_path, lat, lon, auto_fill=auto_fill)
             return
 
         if self._gps_csv_enabled and self._gps_csv_path.strip():
@@ -779,8 +819,10 @@ class MainWindow(QMainWindow):
                 self.gps_status_label.setText("No EXIF GPS — interpolating from CSV...")
                 self._start_csv_geocode_worker(
                     image_path,
-                    auto_fill=(parsed_existing is None),
-                    allow_sticky_fallback=allow_sticky_fallback,
+                    auto_fill=auto_fill,
+                    allow_sticky_fallback=(
+                        allow_sticky_fallback and not self.lock_location_check.isChecked()
+                    ),
                 )
             else:
                 self.apply_gps_btn.setText("Use EXIF GPS")
@@ -914,8 +956,8 @@ class MainWindow(QMainWindow):
         self.apply_gps_btn.setText("Use EXIF GPS")
         self.apply_gps_btn.setEnabled(True)
 
-        # Populate only if fields are still empty so we don't clobber manual edits
-        if auto_fill and self._location_fields_empty():
+        # Populate only if not locked and fields are still empty so we don't clobber edits
+        if auto_fill and not self.lock_location_check.isChecked() and self._location_fields_empty():
             self._apply_cached_geocode()
 
     def _on_csv_geocode_finished(
@@ -937,7 +979,11 @@ class MainWindow(QMainWindow):
             self._current_gps_coords = None
             self._current_gps_source = ""
             self.apply_gps_btn.setEnabled(False)
-            if allow_sticky_fallback and self._apply_sticky_location_if_empty():
+            if (
+                allow_sticky_fallback
+                and not self.lock_location_check.isChecked()
+                and self._apply_sticky_location_if_empty()
+            ):
                 self.gps_status_label.setText("No EXIF GPS (no CSV match; carried over)")
             else:
                 self.gps_status_label.setText("No EXIF GPS (no match in CSV track)")
@@ -968,7 +1014,7 @@ class MainWindow(QMainWindow):
         self.apply_gps_btn.setText("Use CSV GPS")
         self.apply_gps_btn.setEnabled(True)
 
-        if auto_fill and self._location_fields_empty():
+        if auto_fill and not self.lock_location_check.isChecked() and self._location_fields_empty():
             self._apply_cached_geocode()
 
     def _on_geocode_failed(self, request_id: int, image_path: Path, error: str) -> None:
@@ -1102,6 +1148,10 @@ class MainWindow(QMainWindow):
 
     def _on_auto_advance_toggled(self, checked: bool) -> None:
         self._auto_advance = checked
+
+    def _on_lock_location_toggled(self, checked: bool) -> None:
+        self.sticky_location_check.setEnabled(not checked)
+        self.location_locked_warning.setVisible(checked)
 
     def _on_include_date_toggled(self, checked: bool) -> None:
         self.date_edit.setEnabled(checked)

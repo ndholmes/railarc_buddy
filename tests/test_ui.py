@@ -247,3 +247,138 @@ def test_main_window_csv_gps_fallback_and_exif_priority(
     finally:
         win.close()
         clear_track_cache()
+
+
+def test_lock_location_preserves_fields_and_shows_resolved_gps(
+    qapp,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("RAILARC_BUDDY_CACHE", str(tmp_path / "cache"))
+    clear_track_cache()
+
+    csv_file = tmp_path / "gps_log.csv"
+    csv_file.write_text(
+        "1795804513,41.5799045,-90.7729583,Unknown,78,195,Unknown\n"
+        "1795808684,41.5799065,-90.7728597,Unknown,20,193,Unknown\n",
+        encoding="utf-8",
+    )
+
+    photos_dir = tmp_path / "photos"
+    photos_dir.mkdir()
+
+    # Photo 1: plain photo where user enters manual location and locks it
+    p1 = photos_dir / "IMG_001.jpg"
+    _make_sample_jpeg(p1, "2026:11:27 12:00:00", offset_original="-06:00")
+
+    # Photo 2: has EXIF GPS (Omaha, NE) — resolved for preview, but locked fields stay Cheyenne, WY
+    p2 = photos_dir / "IMG_002.jpg"
+    _make_sample_jpeg(
+        p2,
+        "2026:11:27 13:10:00",
+        offset_original="-06:00",
+        gps_lat=(41.0, 15.0, 23.4),
+        gps_lat_ref="N",
+        gps_lon=(95.0, 56.0, 4.2),
+        gps_lon_ref="W",
+    )
+
+    # Photo 3: no EXIF GPS, inside CSV range — resolved for preview, but locked fields stay Cheyenne, WY
+    p3 = photos_dir / "IMG_003.jpg"
+    _make_sample_jpeg(p3, "2026:11:27 13:10:00", offset_original="-06:00")
+
+    conf_file = tmp_path / "railarc-buddy.conf"
+    settings = open_settings(conf_file)
+    settings.setValue("gps_csv/enabled", True)
+    settings.setValue("gps_csv/path", str(csv_file))
+    settings.setValue("gps_csv/camera_tz", "-06:00")
+    settings.sync()
+
+    win = MainWindow(initial_dir=photos_dir, config_path=conf_file)
+    try:
+        _wait_for_workers(qapp, win)
+        assert not win.location_locked_warning.isVisibleTo(win)
+
+        win.city_edit.setText("Cheyenne")
+        win.state_edit.setText("WY")
+        win.country_edit.setText("US")
+        win.lock_location_check.setChecked(True)
+
+        assert not win.sticky_location_check.isEnabled()
+        assert win.location_locked_warning.isVisibleTo(win)
+        assert "Location locked" in win.location_locked_warning.text()
+
+        # Navigate to photo 2 (has EXIF GPS): shows resolved Omaha, NE, keeps Cheyenne, WY
+        win.go_next()
+        _wait_for_workers(qapp, win)
+        assert win.gps_status_label.text().startswith("EXIF GPS:")
+        assert "Omaha" in win.gps_status_label.text()
+        assert win.location_locked_warning.isVisibleTo(win)
+        assert win.city_edit.text() == "Cheyenne"
+        assert win.state_edit.text() == "WY"
+        assert win.country_edit.text() == "US"
+
+        # Navigate to photo 3 (matches CSV GPS): shows resolved IA coords/city, keeps Cheyenne, WY
+        win.go_next()
+        _wait_for_workers(qapp, win)
+        assert win.gps_status_label.text().startswith("CSV GPS:")
+        assert "IA" in win.gps_status_label.text()
+        assert win.location_locked_warning.isVisibleTo(win)
+        assert win.city_edit.text() == "Cheyenne"
+        assert win.state_edit.text() == "WY"
+        assert win.country_edit.text() == "US"
+
+        # Unchecking hides the warning and resumes normal GPS auto-fill on subsequent photos
+        win.lock_location_check.setChecked(False)
+        assert win.sticky_location_check.isEnabled()
+        assert not win.location_locked_warning.isVisibleTo(win)
+        assert win.city_edit.text() == "Cheyenne"
+
+        win.go_previous()
+        _wait_for_workers(qapp, win)
+        assert win.gps_status_label.text().startswith("EXIF GPS:")
+        assert win.city_edit.text() == "Omaha"
+        assert win.state_edit.text() == "NE"
+    finally:
+        win.close()
+        clear_track_cache()
+
+
+def test_load_directory_starts_on_first_unrenamed_image(qapp, tmp_path: Path) -> None:
+    # Naturally sorted order:
+    # 0: BNSF-1234-Omaha_NE-[7-Oct-2021]-000.jpg (renamed)
+    # 1: BNSF-5678-Omaha_NE-[7-Oct-2021]-000.jpg (renamed)
+    # 2: IMG_001.jpg (unrenamed) <- should start here
+    # 3: IMG_002.jpg (unrenamed)
+    mixed_dir = tmp_path / "mixed"
+    mixed_dir.mkdir()
+    _make_sample_jpeg(mixed_dir / "BNSF-1234-Omaha_NE-[7-Oct-2021]-000.jpg", "2021:10:07 09:00:00")
+    _make_sample_jpeg(mixed_dir / "BNSF-5678-Omaha_NE-[7-Oct-2021]-000.jpg", "2021:10:07 09:05:00")
+    _make_sample_jpeg(mixed_dir / "IMG_001.jpg", "2021:10:07 09:10:00")
+    _make_sample_jpeg(mixed_dir / "IMG_002.jpg", "2021:10:07 09:15:00")
+
+    win = MainWindow(initial_dir=mixed_dir, config_path=tmp_path / "test.conf")
+    try:
+        assert win.counter_label.text() == "3 / 4"
+        assert win.filename_label.text() == "IMG_001.jpg"
+        assert not win.renamed_badge.isVisibleTo(win)
+
+        # If all files are already renamed, fall back to index 0
+        all_renamed_dir = tmp_path / "all_renamed"
+        all_renamed_dir.mkdir()
+        _make_sample_jpeg(
+            all_renamed_dir / "UP-1989-Denver_CO-[8-Oct-2021]-000.jpg",
+            "2021:10:08 10:00:00",
+        )
+        _make_sample_jpeg(
+            all_renamed_dir / "UP-1996-Denver_CO-[8-Oct-2021]-000.jpg",
+            "2021:10:08 10:05:00",
+        )
+
+        win.load_directory(all_renamed_dir)
+        assert win.counter_label.text() == "1 / 2"
+        assert win.filename_label.text() == "UP-1989-Denver_CO-[8-Oct-2021]-000.jpg"
+        assert win.renamed_badge.isVisibleTo(win)
+    finally:
+        win.close()
+        clear_track_cache()
