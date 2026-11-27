@@ -100,6 +100,7 @@ class MainWindow(QMainWindow):
         self._current_gps_source: str = ""
         self._last_location: tuple[str, str, str] = ("", "", "")
         self._last_date: date | None = None
+        self._last_date_precision: str = "day"
         self._undo_stack: list[RenameRecord] = []
 
         # Async worker tracking
@@ -371,6 +372,13 @@ class MainWindow(QMainWindow):
         date_row.addWidget(self.include_date_check)
         date_row.addWidget(self.date_edit, 1)
         date_form.addRow("Date:", date_row)
+
+        self.date_precision_combo = QComboBox()
+        self.date_precision_combo.addItem("Exact (Day-Mon-Year)", "day")
+        self.date_precision_combo.addItem("Month & Year (Mon-Year)", "month")
+        self.date_precision_combo.addItem("Year only (Year)", "year")
+        self.date_precision_combo.currentIndexChanged.connect(self._on_date_precision_changed)
+        date_form.addRow("Precision:", self.date_precision_combo)
 
         self.date_status_label = QLabel("No EXIF date")
         self.date_status_label.setStyleSheet("color: #6b7280; font-size: 11px;")
@@ -662,6 +670,7 @@ class MainWindow(QMainWindow):
         if self.include_date_check.isChecked():
             qd = self.date_edit.date()
             self._last_date = date(qd.year(), qd.month(), qd.day())
+            self._last_date_precision = self._current_date_precision()
 
     def go_previous(self) -> None:
         if self._current_index > 0:
@@ -749,27 +758,30 @@ class MainWindow(QMainWindow):
                 self.country_edit.clear()
 
             # Date initialization
-            if self._current_exif.photo_date is not None:
-                d = self._current_exif.photo_date
-                self.include_date_check.setChecked(True)
-                self.date_edit.setEnabled(True)
-                self.date_edit.setDate(QDate(d.year, d.month, d.day))
-                self.date_status_label.setText(f"From {self._current_exif.date_source}")
-            elif parsed_existing and parsed_existing.photo_date is not None:
+            if parsed_existing and parsed_existing.photo_date is not None:
                 d = parsed_existing.photo_date
                 self.include_date_check.setChecked(True)
-                self.date_edit.setEnabled(True)
+                self._set_date_controls_enabled(True)
+                self._set_date_precision(parsed_existing.date_precision)
                 self.date_edit.setDate(QDate(d.year, d.month, d.day))
                 self.date_status_label.setText("Parsed from existing filename")
+            elif self._current_exif.photo_date is not None:
+                d = self._current_exif.photo_date
+                self.include_date_check.setChecked(True)
+                self._set_date_controls_enabled(True)
+                self._set_date_precision("day")
+                self.date_edit.setDate(QDate(d.year, d.month, d.day))
+                self.date_status_label.setText(f"From {self._current_exif.date_source}")
             elif self.sticky_date_check.isChecked() and self._last_date is not None:
                 d = self._last_date
                 self.include_date_check.setChecked(True)
-                self.date_edit.setEnabled(True)
+                self._set_date_controls_enabled(True)
+                self._set_date_precision(self._last_date_precision)
                 self.date_edit.setDate(QDate(d.year, d.month, d.day))
                 self.date_status_label.setText("No EXIF date (carried over)")
             else:
                 self.include_date_check.setChecked(False)
-                self.date_edit.setEnabled(False)
+                self._set_date_controls_enabled(False)
                 self.date_status_label.setText("No EXIF date found")
         finally:
             self._updating_fields = False
@@ -1153,8 +1165,40 @@ class MainWindow(QMainWindow):
         self.sticky_location_check.setEnabled(not checked)
         self.location_locked_warning.setVisible(checked)
 
+    def _current_date_precision(self) -> str:
+        return str(self.date_precision_combo.currentData() or "day")
+
+    def _set_date_controls_enabled(self, enabled: bool) -> None:
+        self.date_edit.setEnabled(enabled)
+        self.date_precision_combo.setEnabled(enabled)
+
+    def _set_date_precision(self, precision: str) -> None:
+        idx = self.date_precision_combo.findData(precision)
+        if idx < 0:
+            idx = 0
+            precision = "day"
+        self.date_precision_combo.blockSignals(True)
+        self.date_precision_combo.setCurrentIndex(idx)
+        self.date_precision_combo.blockSignals(False)
+        self._apply_date_edit_format(precision)
+
+    def _apply_date_edit_format(self, precision: str) -> None:
+        if precision == "year":
+            self.date_edit.setCalendarPopup(False)
+            self.date_edit.setDisplayFormat("yyyy")
+        elif precision == "month":
+            self.date_edit.setCalendarPopup(False)
+            self.date_edit.setDisplayFormat("MMM-yyyy")
+        else:
+            self.date_edit.setDisplayFormat("d-MMM-yyyy")
+            self.date_edit.setCalendarPopup(True)
+
     def _on_include_date_toggled(self, checked: bool) -> None:
-        self.date_edit.setEnabled(checked)
+        self._set_date_controls_enabled(checked)
+        self._update_preview()
+
+    def _on_date_precision_changed(self) -> None:
+        self._apply_date_edit_format(self._current_date_precision())
         self._update_preview()
 
     def _on_mark_changed(self, text: str) -> None:
@@ -1193,7 +1237,8 @@ class MainWindow(QMainWindow):
                 self.country_edit.setText(self._last_location[2])
             if self._last_date is not None:
                 self.include_date_check.setChecked(True)
-                self.date_edit.setEnabled(True)
+                self._set_date_controls_enabled(True)
+                self._set_date_precision(self._last_date_precision)
                 self.date_edit.setDate(
                     QDate(self._last_date.year, self._last_date.month, self._last_date.day)
                 )
@@ -1203,9 +1248,15 @@ class MainWindow(QMainWindow):
 
     def current_metadata(self) -> PhotoMetadata:
         photo_date: date | None = None
+        date_precision = self._current_date_precision()
         if self.include_date_check.isChecked():
             qd = self.date_edit.date()
-            photo_date = date(qd.year(), qd.month(), qd.day())
+            if date_precision == "year":
+                photo_date = date(qd.year(), 1, 1)
+            elif date_precision == "month":
+                photo_date = date(qd.year(), qd.month(), 1)
+            else:
+                photo_date = date(qd.year(), qd.month(), qd.day())
 
         return PhotoMetadata(
             reporting_mark=self.mark_edit.text().strip(),
@@ -1214,6 +1265,7 @@ class MainWindow(QMainWindow):
             state=self.state_edit.text().strip(),
             country=self.country_edit.text().strip(),
             photo_date=photo_date,
+            date_precision=date_precision,
         )
 
     def _update_preview(self) -> None:

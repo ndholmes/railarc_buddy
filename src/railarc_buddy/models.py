@@ -19,6 +19,7 @@ class PhotoMetadata:
     state: str = ""
     country: str = ""
     photo_date: date | None = None
+    date_precision: str = "day"  # "day", "month", or "year"
 
 
 @dataclass

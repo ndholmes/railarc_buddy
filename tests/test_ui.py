@@ -11,7 +11,7 @@ from PIL import ExifTags, Image
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QPointF, Qt
+from PySide6.QtCore import QDate, QPointF, Qt
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import QApplication
 
@@ -379,6 +379,63 @@ def test_load_directory_starts_on_first_unrenamed_image(qapp, tmp_path: Path) ->
         assert win.counter_label.text() == "1 / 2"
         assert win.filename_label.text() == "UP-1989-Denver_CO-[8-Oct-2021]-000.jpg"
         assert win.renamed_badge.isVisibleTo(win)
+    finally:
+        win.close()
+        clear_track_cache()
+
+
+def test_inexact_month_year_and_year_only_dates(qapp, tmp_path: Path) -> None:
+    photos_dir = tmp_path / "slides"
+    photos_dir.mkdir()
+    # Slide scans without EXIF date
+    s1 = photos_dir / "SCAN_001.jpg"
+    s2 = photos_dir / "SCAN_002.jpg"
+    Image.new("RGB", (64, 48), color=(40, 40, 40)).save(s1, format="JPEG")
+    Image.new("RGB", (64, 48), color=(40, 40, 40)).save(s2, format="JPEG")
+
+    win = MainWindow(initial_dir=photos_dir, config_path=tmp_path / "test.conf")
+    try:
+        win.mark_edit.setText("DRGW")
+        win.number_edit.setText("5371")
+        win.city_edit.setText("Pueblo")
+        win.state_edit.setText("CO")
+        win.country_edit.setText("US")
+
+        # Enable date and switch to Month & Year -> [Aug-1987]
+        win.include_date_check.setChecked(True)
+        win.date_edit.setDate(QDate(1987, 8, 15))
+        month_idx = win.date_precision_combo.findData("month")
+        win.date_precision_combo.setCurrentIndex(month_idx)
+
+        assert win.date_edit.displayFormat() == "MMM-yyyy"
+        assert win.preview_label.text() == "DRGW-5371-Pueblo_CO-[Aug-1987]-000.jpg"
+
+        # Rename photo 1 and auto-advance to photo 2 -> carries over Month & Year precision
+        win.auto_advance_check.setChecked(True)
+        win.rename_current_image()
+        renamed1 = photos_dir / "DRGW-5371-Pueblo_CO-[Aug-1987]-000.jpg"
+        assert renamed1.exists()
+
+        assert win.filename_label.text() == "SCAN_002.jpg"
+        assert win.include_date_check.isChecked()
+        assert win.date_precision_combo.currentData() == "month"
+        assert win.date_edit.date().year() == 1987
+        assert win.date_edit.date().month() == 8
+
+        # Switch photo 2 to Year only -> [1987]
+        year_idx = win.date_precision_combo.findData("year")
+        win.date_precision_combo.setCurrentIndex(year_idx)
+        assert win.date_edit.displayFormat() == "yyyy"
+        win.mark_edit.setText("DRGW")
+        win.number_edit.setText("5372")
+        assert win.preview_label.text() == "DRGW-5372-Pueblo_CO-[1987]-000.jpg"
+
+        # Go back to renamed photo 1 -> parses [Aug-1987] with month precision
+        win.go_previous()
+        assert win.renamed_badge.isVisibleTo(win)
+        assert win.date_precision_combo.currentData() == "month"
+        assert win.date_edit.date().year() == 1987
+        assert win.date_edit.date().month() == 8
     finally:
         win.close()
         clear_track_cache()

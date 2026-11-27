@@ -21,6 +21,42 @@ def test_format_date_token_no_leading_zero() -> None:
     assert format_date_token(date(2021, 10, 7)) == "[7-Oct-2021]"
     assert format_date_token(date(2026, 1, 15)) == "[15-Jan-2026]"
     assert format_date_token(date(2024, 12, 1)) == "[1-Dec-2024]"
+    assert format_date_token(date(1987, 8, 1), "month") == "[Aug-1987]"
+    assert format_date_token(date(1987, 1, 1), "year") == "[1987]"
+
+
+def test_inexact_date_build_and_parse_round_trip() -> None:
+    meta_month = PhotoMetadata(
+        reporting_mark="DRGW",
+        car_number="5371",
+        city="Pueblo",
+        state="CO",
+        country="US",
+        photo_date=date(1987, 8, 1),
+        date_precision="month",
+    )
+    assert build_base_stem(meta_month) == "DRGW-5371-Pueblo_CO-[Aug-1987]"
+
+    parsed_month = parse_existing_filename(Path("DRGW-5371-Pueblo_CO-[Aug-1987]-000.jpg"))
+    assert parsed_month is not None
+    assert parsed_month.photo_date == date(1987, 8, 1)
+    assert parsed_month.date_precision == "month"
+
+    meta_year = PhotoMetadata(
+        reporting_mark="DRGW",
+        car_number="5371",
+        city="Pueblo",
+        state="CO",
+        country="US",
+        photo_date=date(1987, 1, 1),
+        date_precision="year",
+    )
+    assert build_base_stem(meta_year) == "DRGW-5371-Pueblo_CO-[1987]"
+
+    parsed_year = parse_existing_filename(Path("DRGW-5371-Pueblo_CO-[1987]-002.jpg"))
+    assert parsed_year is not None
+    assert parsed_year.photo_date == date(1987, 1, 1)
+    assert parsed_year.date_precision == "year"
 
 
 def test_exact_target_format_example(tmp_path: Path) -> None:
