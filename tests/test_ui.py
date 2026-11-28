@@ -555,7 +555,7 @@ def test_auto_gemini_checkbox_detects_only_unrenamed_photos(
         }
         return DetectionResult(
             reporting_mark="BNSF",
-            car_number=num_map.get(image_path.name, "1111"),
+            equipment_number=num_map.get(image_path.name, "1111"),
             confidence="high",
             notes="Clear stencil",
         )
@@ -660,7 +660,7 @@ def test_main_window_embeds_reads_updates_and_undoes_railarc_xmp(qapp, tmp_path:
         xmp1 = read_railarc_xmp(renamed1)
         assert xmp1 is not None
         assert xmp1.reporting_mark == "DRGW"
-        assert xmp1.car_number == "5371"
+        assert xmp1.equipment_number == "5371"
         assert xmp1.city == "Pueblo"
         assert xmp1.state == "CO"
         assert xmp1.country == "US"
@@ -719,7 +719,7 @@ def test_xmp_inspector_dialog_and_menu_shortcut(qapp, tmp_path: Path) -> None:
         jpg_tagged,
         PhotoMetadata(
             reporting_mark="DRGW",
-            car_number="5371",
+            equipment_number="5371",
             city="Pueblo",
             state="CO",
             country="US",

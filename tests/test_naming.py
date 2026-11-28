@@ -32,7 +32,7 @@ def test_format_date_token_no_leading_zero() -> None:
 def test_inexact_date_build_and_parse_round_trip() -> None:
     meta_month = PhotoMetadata(
         reporting_mark="DRGW",
-        car_number="5371",
+        equipment_number="5371",
         city="Pueblo",
         state="CO",
         country="US",
@@ -48,7 +48,7 @@ def test_inexact_date_build_and_parse_round_trip() -> None:
 
     meta_year = PhotoMetadata(
         reporting_mark="DRGW",
-        car_number="5371",
+        equipment_number="5371",
         city="Pueblo",
         state="CO",
         country="US",
@@ -64,7 +64,7 @@ def test_inexact_date_build_and_parse_round_trip() -> None:
 
     meta_unknown = PhotoMetadata(
         reporting_mark="DRGW",
-        car_number="5371",
+        equipment_number="5371",
         city="Pueblo",
         state="CO",
         country="US",
@@ -102,7 +102,7 @@ def test_exact_target_format_example(tmp_path: Path) -> None:
 
     meta = PhotoMetadata(
         reporting_mark="bnsf",
-        car_number="1234",
+        equipment_number="1234",
         city="Omaha",
         state="NE",
         country="US",
@@ -121,7 +121,7 @@ def test_sequence_increments_on_collision(tmp_path: Path) -> None:
 
     meta = PhotoMetadata(
         reporting_mark="BNSF",
-        car_number="1234",
+        equipment_number="1234",
         city="Omaha",
         state="NE",
         country="US",
@@ -138,7 +138,7 @@ def test_existing_file_keeps_own_sequence_slot(tmp_path: Path) -> None:
 
     meta = PhotoMetadata(
         reporting_mark="BNSF",
-        car_number="1234",
+        equipment_number="1234",
         city="Omaha",
         state="NE",
         country="US",
@@ -191,7 +191,7 @@ def test_parse_and_format_other_equipment() -> None:
 def test_build_base_stem_sanitizes_invalid_chars() -> None:
     meta = PhotoMetadata(
         reporting_mark="up / ",
-        car_number=" 844 ",
+        equipment_number=" 844 ",
         city="Cheyenne?",
         state="WY",
         country="US",
@@ -213,7 +213,7 @@ def test_parse_existing_filename_round_trip() -> None:
     parsed = parse_existing_filename(p)
     assert parsed is not None
     assert parsed.reporting_mark == "BNSF"
-    assert parsed.car_number == "1234"
+    assert parsed.equipment_number == "1234"
     assert parsed.city == "Council Bluffs"
     assert parsed.state == "IA"
     assert parsed.country == "US"

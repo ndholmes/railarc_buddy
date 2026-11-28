@@ -43,11 +43,11 @@ def test_gemini_parse_response_json() -> None:
     raw = """```json
     {
       "reporting_mark": "bnsf ",
-      "car_number": "1234",
+      "equipment_number": "1234",
       "other_equipment": [
-        {"reporting_mark": "bnsf", "car_number": "1234"},
-        {"reporting_mark": "sp", "car_number": "8241"},
-        {"reporting_mark": "ttx", "car_number": "154209"}
+        {"reporting_mark": "bnsf", "equipment_number": "1234"},
+        {"reporting_mark": "sp", "equipment_number": "8241"},
+        {"reporting_mark": "ttx", "equipment_number": "154209"}
       ],
       "confidence": "high",
       "notes": "Clear cab side lettering."
@@ -55,7 +55,7 @@ def test_gemini_parse_response_json() -> None:
     ```"""
     parsed = _parse_response_json(raw)
     assert parsed.reporting_mark == "BNSF"
-    assert parsed.car_number == "1234"
+    assert parsed.equipment_number == "1234"
     assert parsed.other_equipment == [
         EquipmentEntry("SP", "8241"),
         EquipmentEntry("TTX", "154209"),

@@ -72,7 +72,7 @@ class XmpInspectorDialog(QDialog):
         self._field_labels: dict[str, QLabel] = {}
         for key, caption in (
             ("primary", "Primary Equipment:"),
-            ("other", "Other Cars:"),
+            ("other", "Other Equipment:"),
             ("location", "Location:"),
             ("date", "Photo Date:"),
             ("notes", "Notes:"),
@@ -140,7 +140,7 @@ class XmpInspectorDialog(QDialog):
                 "No RailARC XMP metadata block found in this image."
             )
         else:
-            primary = " ".join(p for p in (meta.reporting_mark, meta.car_number) if p) or "—"
+            primary = " ".join(p for p in (meta.reporting_mark, meta.equipment_number) if p) or "—"
             other = format_other_equipment(meta.other_equipment) or "—"
             loc = ", ".join(p for p in (meta.city, meta.state, meta.country) if p) or "—"
 

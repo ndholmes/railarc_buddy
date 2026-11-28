@@ -300,34 +300,44 @@ class MainWindow(QMainWindow):
         equip_form = QFormLayout(equip_group)
         equip_form.setSpacing(8)
 
+        equip_id_row = QHBoxLayout()
+        equip_id_row.setSpacing(8)
+
         self.mark_edit = QLineEdit()
-        self.mark_edit.setPlaceholderText("Up to 4 letters (e.g. BNSF, UP, TTX)")
+        self.mark_edit.setPlaceholderText("BNSF")
+        self.mark_edit.setToolTip("Reporting mark (up to 4 uppercase letters, e.g. BNSF, UP, TTX)")
         self.mark_edit.setMaxLength(4)
+        self.mark_edit.setMaximumWidth(90)
         self.mark_edit.setValidator(
             QRegularExpressionValidator(QRegularExpression(r"[A-Za-z]{0,4}"), self.mark_edit)
         )
         self.mark_edit.setClearButtonEnabled(True)
         self.mark_edit.textChanged.connect(self._on_mark_changed)
         self.mark_edit.returnPressed.connect(self._on_enter_pressed)
-        equip_form.addRow("Reporting Mark:", self.mark_edit)
 
+        number_label = QLabel("Number:")
         self.number_edit = QLineEdit()
         self.number_edit.setPlaceholderText("e.g. 1234")
+        self.number_edit.setToolTip("Equipment / road number")
         self.number_edit.setClearButtonEnabled(True)
         self.number_edit.textChanged.connect(self._update_preview)
         self.number_edit.returnPressed.connect(self._on_enter_pressed)
-        equip_form.addRow("Car Number:", self.number_edit)
+
+        equip_id_row.addWidget(self.mark_edit)
+        equip_id_row.addWidget(number_label)
+        equip_id_row.addWidget(self.number_edit, 1)
+        equip_form.addRow("Reporting Mark:", equip_id_row)
 
         self.other_cars_edit = QLineEdit()
         self.other_cars_edit.setPlaceholderText("Optional: e.g. SP 8241, TTX 154209")
         self.other_cars_edit.setToolTip(
-            "Comma-separated reporting marks & numbers of other cars visible in the photo "
+            "Comma-separated reporting marks & equipment numbers of other locomotives or cars visible in the photo "
             "(saved in the RailARC XMP block)."
         )
         self.other_cars_edit.setClearButtonEnabled(True)
         self.other_cars_edit.textChanged.connect(self._update_preview)
         self.other_cars_edit.returnPressed.connect(self._on_enter_pressed)
-        equip_form.addRow("Other Cars:", self.other_cars_edit)
+        equip_form.addRow("Other Equipment:", self.other_cars_edit)
 
         detect_row = QHBoxLayout()
         self.detect_btn = QPushButton("Detect with Gemini (Ctrl+D)")
@@ -544,7 +554,7 @@ class MainWindow(QMainWindow):
 
         self.copy_prev_equip_btn = QPushButton("Copy Previous Mark/Num")
         self.copy_prev_equip_btn.setToolTip(
-            "Copy reporting mark, car number, and other cars from the previous photo"
+            "Copy reporting mark, equipment number, and other equipment from the previous photo"
         )
         self.copy_prev_equip_btn.clicked.connect(self._copy_previous_equipment)
 
@@ -820,7 +830,7 @@ class MainWindow(QMainWindow):
             primary = " ".join(p for p in (mark, number) if p)
             summary = f"{primary} (+ {other})" if primary and other else (primary or other)
             self.copy_prev_equip_btn.setToolTip(
-                f"Copy reporting mark, car number, and other cars from the previous photo ({summary})"
+                f"Copy reporting mark, equipment number, and other equipment from the previous photo ({summary})"
             )
         city = self.city_edit.text().strip()
         state = self.state_edit.text().strip()
@@ -921,8 +931,8 @@ class MainWindow(QMainWindow):
                 or (parsed_existing.reporting_mark if parsed_existing else "")
             )
             num_val = (
-                (xmp_meta.car_number if xmp_meta and xmp_meta.car_number else "")
-                or (parsed_existing.car_number if parsed_existing else "")
+                (xmp_meta.equipment_number if xmp_meta and xmp_meta.equipment_number else "")
+                or (parsed_existing.equipment_number if parsed_existing else "")
             )
             if mark_val:
                 self.mark_edit.setText(mark_val)
@@ -1033,7 +1043,7 @@ class MainWindow(QMainWindow):
         self._request_counter += 1
         self._active_gemini_request_id = self._request_counter
         if self.auto_gemini_check.isChecked():
-            has_xmp_equip = bool(xmp_meta and xmp_meta.reporting_mark and xmp_meta.car_number)
+            has_xmp_equip = bool(xmp_meta and xmp_meta.reporting_mark and xmp_meta.equipment_number)
             if parsed_existing is None and not has_xmp_equip:
                 self.run_gemini_detection(interactive=False)
             else:
@@ -1381,10 +1391,10 @@ class MainWindow(QMainWindow):
                 not auto_triggered or not self.mark_edit.text().strip()
             ):
                 self.mark_edit.setText(result.reporting_mark)
-            if result.car_number and (
+            if result.equipment_number and (
                 not auto_triggered or not self.number_edit.text().strip()
             ):
-                self.number_edit.setText(result.car_number)
+                self.number_edit.setText(result.equipment_number)
             if result.other_equipment and (
                 not auto_triggered or not self.other_cars_edit.text().strip()
             ):
@@ -1408,7 +1418,7 @@ class MainWindow(QMainWindow):
             summary = f"{summary} — {result.notes}"
         self.gemini_status_label.setText(summary)
         self.statusBar().showMessage(
-            f"Gemini detected {result.reporting_mark or '?'} {result.car_number or '?'}.",
+            f"Gemini detected {result.reporting_mark or '?'} {result.equipment_number or '?'}.",
             4000,
         )
 
@@ -1672,7 +1682,8 @@ class MainWindow(QMainWindow):
     def _copy_previous_equipment(self) -> None:
         if not any(self._last_equipment):
             self.statusBar().showMessage(
-                "No previous reporting mark, number, or other cars to copy yet.", 3000
+                "No previous reporting mark, equipment number, or other equipment to copy yet.",
+                3000,
             )
             return
         self._updating_fields = True
@@ -1711,7 +1722,7 @@ class MainWindow(QMainWindow):
 
         return PhotoMetadata(
             reporting_mark=self.mark_edit.text().strip(),
-            car_number=self.number_edit.text().strip(),
+            equipment_number=self.number_edit.text().strip(),
             city=self.city_edit.text().strip(),
             state=self.state_edit.text().strip(),
             country=self.country_edit.text().strip(),
@@ -1738,7 +1749,7 @@ class MainWindow(QMainWindow):
         meta = self.current_metadata()
         _, invalid_other = parse_other_equipment(self.other_cars_edit.text())
         if invalid_other:
-            self.preview_label.setText("Invalid entry in Other Cars")
+            self.preview_label.setText("Invalid entry in Other Equipment")
             self.preview_note_label.setText(
                 f"Could not parse: {', '.join(invalid_other)} (use 'MARK NUMBER', e.g. SP 8241, TTX 154209)"
             )
@@ -1759,8 +1770,8 @@ class MainWindow(QMainWindow):
             self.rename_btn.setEnabled(False)
             return
 
-        if not meta.reporting_mark or not meta.car_number:
-            self.preview_label.setText("Enter reporting mark and car number")
+        if not meta.reporting_mark or not meta.equipment_number:
+            self.preview_label.setText("Enter reporting mark and equipment number")
             self.preview_note_label.setText("")
             self.rename_btn.setText("Rename")
             self.rename_btn.setEnabled(False)
@@ -1817,8 +1828,8 @@ class MainWindow(QMainWindow):
         if invalid_other:
             QMessageBox.warning(
                 self,
-                "Invalid Other Cars",
-                f"Could not parse Other Cars entries: {', '.join(invalid_other)}\n"
+                "Invalid Other Equipment",
+                f"Could not parse Other Equipment entries: {', '.join(invalid_other)}\n"
                 "Use comma-separated 'MARK NUMBER' pairs (e.g. SP 8241, TTX 154209).",
             )
             self.other_cars_edit.setFocus()
@@ -1834,11 +1845,11 @@ class MainWindow(QMainWindow):
             self.inexact_date_edit.setFocus()
             return
 
-        if not meta.reporting_mark or not meta.car_number:
+        if not meta.reporting_mark or not meta.equipment_number:
             QMessageBox.warning(
                 self,
                 "Missing Fields",
-                "Please enter both Reporting Mark and Car Number before renaming.",
+                "Please enter both Reporting Mark and Equipment Number before renaming.",
             )
             return
 

@@ -13,7 +13,7 @@ from datetime import date
 from pathlib import Path
 
 from railarc_buddy.models import EquipmentEntry, PhotoMetadata
-from railarc_buddy.naming import normalize_car_number, normalize_reporting_mark
+from railarc_buddy.naming import normalize_equipment_number, normalize_reporting_mark
 
 RAILARC_NS = "https://railarc.org/ns/xmp/1.0/"
 RAILARC_SCHEMA_VERSION = "1"
@@ -227,11 +227,11 @@ def _build_railarc_description(meta: PhotoMetadata) -> ET.Element:
     desc.set(_qname(RAILARC_NS, "SchemaVersion"), RAILARC_SCHEMA_VERSION)
 
     mark = normalize_reporting_mark(meta.reporting_mark)
-    number = normalize_car_number(meta.car_number)
+    number = normalize_equipment_number(meta.equipment_number)
     if mark:
         desc.set(_qname(RAILARC_NS, "ReportingMark"), mark)
     if number:
-        desc.set(_qname(RAILARC_NS, "CarNumber"), number)
+        desc.set(_qname(RAILARC_NS, "EquipmentNumber"), number)
     if meta.city.strip():
         desc.set(_qname(RAILARC_NS, "City"), meta.city.strip())
     if meta.state.strip():
@@ -257,15 +257,15 @@ def _build_railarc_description(meta: PhotoMetadata) -> ET.Element:
         notes_el = ET.SubElement(desc, _qname(RAILARC_NS, "Notes"))
         notes_el.text = notes_clean
 
-    # Secondary / other cars in the image as a standard XMP rdf:Seq of Resource structs
+    # Secondary / other equipment in the image as a standard XMP rdf:Seq of Resource structs
     cleaned_other: list[EquipmentEntry] = []
     seen: set[EquipmentEntry] = set()
     for entry in meta.other_equipment:
         om = normalize_reporting_mark(entry.reporting_mark)
-        on = normalize_car_number(entry.car_number)
+        on = normalize_equipment_number(entry.equipment_number)
         if not om or not on:
             continue
-        norm = EquipmentEntry(reporting_mark=om, car_number=on)
+        norm = EquipmentEntry(reporting_mark=om, equipment_number=on)
         if norm not in seen:
             seen.add(norm)
             cleaned_other.append(norm)
@@ -278,8 +278,8 @@ def _build_railarc_description(meta: PhotoMetadata) -> ET.Element:
             li_el.set(_qname(RDF_NS, "parseType"), "Resource")
             mark_el = ET.SubElement(li_el, _qname(RAILARC_NS, "ReportingMark"))
             mark_el.text = entry.reporting_mark
-            num_el = ET.SubElement(li_el, _qname(RAILARC_NS, "CarNumber"))
-            num_el.text = entry.car_number
+            num_el = ET.SubElement(li_el, _qname(RAILARC_NS, "EquipmentNumber"))
+            num_el.text = entry.equipment_number
 
     return desc
 
@@ -493,7 +493,11 @@ def read_railarc_xmp(jpeg_path: Path) -> PhotoMetadata | None:
         found_railarc = True
 
         mark = _get_railarc_scalar(desc, "ReportingMark") or mark
-        number = _get_railarc_scalar(desc, "CarNumber") or number
+        number = (
+            _get_railarc_scalar(desc, "EquipmentNumber")
+            or _get_railarc_scalar(desc, "CarNumber")
+            or number
+        )
         city = _get_railarc_scalar(desc, "City") or city
         state = _get_railarc_scalar(desc, "State") or state
         country = _get_railarc_scalar(desc, "Country") or country
@@ -507,9 +511,12 @@ def read_railarc_xmp(jpeg_path: Path) -> PhotoMetadata | None:
         if other_el is not None:
             for li in other_el.findall(f".//{_qname(RDF_NS, 'li')}"):
                 om = normalize_reporting_mark(_get_railarc_scalar(li, "ReportingMark"))
-                on = normalize_car_number(_get_railarc_scalar(li, "CarNumber"))
+                on = normalize_equipment_number(
+                    _get_railarc_scalar(li, "EquipmentNumber")
+                    or _get_railarc_scalar(li, "CarNumber")
+                )
                 if om and on:
-                    entry = EquipmentEntry(reporting_mark=om, car_number=on)
+                    entry = EquipmentEntry(reporting_mark=om, equipment_number=on)
                     if entry not in seen_other:
                         seen_other.add(entry)
                         other_equipment.append(entry)
@@ -520,7 +527,7 @@ def read_railarc_xmp(jpeg_path: Path) -> PhotoMetadata | None:
     parsed_date, precision = _parse_xmp_date(raw_date, raw_precision)
     return PhotoMetadata(
         reporting_mark=normalize_reporting_mark(mark),
-        car_number=normalize_car_number(number),
+        equipment_number=normalize_equipment_number(number),
         city=city,
         state=state,
         country=country.upper(),

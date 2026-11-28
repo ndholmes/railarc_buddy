@@ -102,13 +102,13 @@ def normalize_reporting_mark(value: str) -> str:
     return "".join(ch for ch in value.upper() if "A" <= ch <= "Z")[:4]
 
 
-def normalize_car_number(value: str) -> str:
-    """Normalize a road/car number to alphanumeric characters only."""
+def normalize_equipment_number(value: str) -> str:
+    """Normalize a road/equipment number to alphanumeric characters only."""
     return re.sub(r"[^0-9A-Za-z]", "", value.upper())
 
 
 def parse_other_equipment(text: str) -> tuple[list[EquipmentEntry], list[str]]:
-    """Parse a comma/semicolon-separated list of secondary cars (e.g. 'SP 8241, TTX 154209').
+    """Parse a comma/semicolon-separated list of secondary equipment (e.g. 'SP 8241, TTX 154209').
 
     Returns `(entries, invalid_tokens)`. Entries are normalized and deduplicated
     while preserving order.
@@ -129,11 +129,11 @@ def parse_other_equipment(text: str) -> tuple[list[EquipmentEntry], list[str]]:
             invalid.append(item)
             continue
         mark = normalize_reporting_mark(match.group(1))
-        number = normalize_car_number(match.group(2))
+        number = normalize_equipment_number(match.group(2))
         if not mark or not number:
             invalid.append(item)
             continue
-        entry = EquipmentEntry(reporting_mark=mark, car_number=number)
+        entry = EquipmentEntry(reporting_mark=mark, equipment_number=number)
         if entry not in seen:
             seen.add(entry)
             entries.append(entry)
@@ -143,7 +143,7 @@ def parse_other_equipment(text: str) -> tuple[list[EquipmentEntry], list[str]]:
 
 def format_other_equipment(entries: list[EquipmentEntry]) -> str:
     """Format secondary equipment entries for display in the UI line edit."""
-    return ", ".join(f"{e.reporting_mark} {e.car_number}" for e in entries)
+    return ", ".join(f"{e.reporting_mark} {e.equipment_number}" for e in entries)
 
 
 def sanitize_token(value: str, replace_spaces: str = "_") -> str:
@@ -266,7 +266,7 @@ def build_base_stem(meta: PhotoMetadata) -> str:
     Example: 'BNSF-1234-Omaha_NE-[7-Oct-2021]'
     """
     mark = normalize_reporting_mark(meta.reporting_mark)
-    number = sanitize_token(meta.car_number.upper(), replace_spaces="")
+    number = sanitize_token(meta.equipment_number.upper(), replace_spaces="")
     location = format_location(meta.city, meta.state, meta.country)
     date_tok = format_date_token(meta.photo_date, meta.date_precision)
 
@@ -381,7 +381,7 @@ def parse_existing_filename(path: Path) -> PhotoMetadata | None:
 
     return PhotoMetadata(
         reporting_mark=match.group("mark").upper(),
-        car_number=match.group("number"),
+        equipment_number=match.group("number"),
         city=city,
         state=state,
         country=country,

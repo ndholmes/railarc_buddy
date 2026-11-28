@@ -64,7 +64,7 @@ def test_write_and_read_railarc_xmp_lossless_round_trip(tmp_path: Path) -> None:
 
     meta = PhotoMetadata(
         reporting_mark="DRGW",
-        car_number="5371",
+        equipment_number="5371",
         city="Pueblo",
         state="CO",
         country="US",
@@ -104,6 +104,7 @@ def test_write_and_read_railarc_xmp_lossless_round_trip(tmp_path: Path) -> None:
     railarc_xml = read_railarc_xmp_xml(jpg)
     assert railarc_xml is not None
     assert "DRGW" in railarc_xml
+    assert 'EquipmentNumber="5371"' in railarc_xml
     assert "Nathan Holmes" in railarc_xml
     assert "154209" in railarc_xml
     assert "Grande Gold paint" in railarc_xml
@@ -136,7 +137,7 @@ def test_merge_preserves_existing_lightroom_xmp_and_updates_idempotently(tmp_pat
 
     meta1 = PhotoMetadata(
         reporting_mark="BNSF",
-        car_number="1234",
+        equipment_number="1234",
         city="Omaha",
         state="NE",
         country="US",
@@ -152,7 +153,7 @@ def test_merge_preserves_existing_lightroom_xmp_and_updates_idempotently(tmp_pat
     # Update a second time with unknown date and different secondary cars
     meta2 = PhotoMetadata(
         reporting_mark="BNSF",
-        car_number="1234",
+        equipment_number="1234",
         city="Omaha",
         state="NE",
         country="US",

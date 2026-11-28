@@ -178,7 +178,7 @@ class SettingsDialog(QDialog):
         xmp_form.addRow("Contributor User ID:", self.contributor_user_id_edit)
 
         xmp_hint = QLabel(
-            "Losslessly embeds equipment, other cars, location, date, and contributor fields "
+            "Losslessly embeds equipment, other equipment, location, date, notes, and contributor fields "
             "into the JPEG APP1 XMP segment (no image re-compression)."
         )
         xmp_hint.setStyleSheet("color: #6b7280; font-size: 11px;")

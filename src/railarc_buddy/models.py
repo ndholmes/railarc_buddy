@@ -11,10 +11,10 @@ from pathlib import Path
 
 @dataclass(frozen=True)
 class EquipmentEntry:
-    """A railroad reporting mark and car number pair."""
+    """A railroad reporting mark and equipment number pair."""
 
     reporting_mark: str
-    car_number: str
+    equipment_number: str
 
 
 @dataclass
@@ -22,7 +22,7 @@ class PhotoMetadata:
     """User-editable metadata used to build the roster photo filename and XMP block."""
 
     reporting_mark: str = ""
-    car_number: str = ""
+    equipment_number: str = ""
     city: str = ""
     state: str = ""
     country: str = ""
@@ -73,10 +73,10 @@ class GeocodeResult:
 
 @dataclass
 class DetectionResult:
-    """Reporting mark and car number detected by Gemini."""
+    """Reporting mark and equipment number detected by Gemini."""
 
     reporting_mark: str
-    car_number: str
+    equipment_number: str
     confidence: str = "medium"
     notes: str = ""
     other_equipment: list[EquipmentEntry] = field(default_factory=list)
