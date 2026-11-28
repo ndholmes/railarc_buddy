@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
 
 from railarc_buddy.naming import format_date_token, format_other_equipment
 from railarc_buddy.xmp_service import (
+    format_image_license_label,
     read_railarc_xmp,
     read_railarc_xmp_xml,
     read_raw_xmp_xml,
@@ -77,6 +78,7 @@ class XmpInspectorDialog(QDialog):
             ("date", "Photo Date:"),
             ("notes", "Notes:"),
             ("contributor", "Contributor:"),
+            ("license", "License:"),
         ):
             lbl = QLabel("—")
             lbl.setWordWrap(True)
@@ -160,6 +162,9 @@ class XmpInspectorDialog(QDialog):
             self._field_labels["date"].setText(date_display)
             self._field_labels["notes"].setText(meta.notes or "—")
             self._field_labels["contributor"].setText(contrib)
+            self._field_labels["license"].setText(
+                format_image_license_label(meta.license) or "—"
+            )
 
             self.railarc_xml_edit.setPlainText(railarc_xml or "")
 

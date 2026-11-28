@@ -37,6 +37,10 @@ from railarc_buddy.gps_track_service import (
     DEFAULT_MAX_GAP_MINUTES,
     parse_camera_timezone,
 )
+from railarc_buddy.xmp_service import (
+    DEFAULT_IMAGE_LICENSE,
+    IMAGE_LICENSE_OPTIONS,
+)
 
 
 class SettingsDialog(QDialog):
@@ -56,6 +60,7 @@ class SettingsDialog(QDialog):
         xmp_enabled: bool = True,
         contributor_name: str = "",
         contributor_user_id: str = "",
+        image_license: str = DEFAULT_IMAGE_LICENSE,
         config_file: str = "",
         parent: QWidget | None = None,
     ) -> None:
@@ -177,9 +182,20 @@ class SettingsDialog(QDialog):
         self.contributor_user_id_edit.setClearButtonEnabled(True)
         xmp_form.addRow("Contributor User ID:", self.contributor_user_id_edit)
 
+        self.image_license_combo = QComboBox()
+        for code, label in IMAGE_LICENSE_OPTIONS:
+            self.image_license_combo.addItem(label, code)
+        resolved_license = (image_license or "").strip() or DEFAULT_IMAGE_LICENSE
+        lic_idx = self.image_license_combo.findData(resolved_license)
+        if lic_idx < 0:
+            self.image_license_combo.insertItem(0, resolved_license, resolved_license)
+            lic_idx = 0
+        self.image_license_combo.setCurrentIndex(lic_idx)
+        xmp_form.addRow("Image License:", self.image_license_combo)
+
         xmp_hint = QLabel(
-            "Losslessly embeds equipment, other equipment, location, date, notes, and contributor fields "
-            "into the JPEG APP1 XMP segment (no image re-compression)."
+            "Losslessly embeds equipment, other equipment, location, date, notes, contributor, "
+            "and license fields into the JPEG APP1 XMP segment (no image re-compression)."
         )
         xmp_hint.setStyleSheet("color: #6b7280; font-size: 11px;")
         xmp_hint.setWordWrap(True)
@@ -258,6 +274,9 @@ class SettingsDialog(QDialog):
             "xmp_enabled": self.xmp_enabled_check.isChecked(),
             "contributor_name": self.contributor_name_edit.text().strip(),
             "contributor_user_id": self.contributor_user_id_edit.text().strip(),
+            "image_license": str(
+                self.image_license_combo.currentData() or DEFAULT_IMAGE_LICENSE
+            ),
             "loupe_diameter": self.loupe_size_spin.value(),
             "auto_advance": self.auto_advance_check.isChecked(),
         }

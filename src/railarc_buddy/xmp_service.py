@@ -18,6 +18,27 @@ from railarc_buddy.naming import normalize_equipment_number, normalize_reporting
 RAILARC_NS = "https://railarc.org/ns/xmp/1.0/"
 RAILARC_SCHEMA_VERSION = "1"
 
+DEFAULT_IMAGE_LICENSE = "All Rights Reserved"
+
+# (XMP stored value, UI display label)
+IMAGE_LICENSE_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("All Rights Reserved", "All Rights Reserved"),
+    ("CC-BY-4.0", "Creative Commons BY (CC BY 4.0)"),
+    ("CC-BY-SA-4.0", "Creative Commons BY-SA (CC BY-SA 4.0)"),
+    ("CC-BY-NC-SA-4.0", "Creative Commons BY-NC-SA (CC BY-NC-SA 4.0)"),
+    ("CC-BY-ND-4.0", "Creative Commons BY-ND (CC BY-ND 4.0)"),
+    ("CC-BY-NC-ND-4.0", "Creative Commons BY-NC-ND (CC BY-NC-ND 4.0)"),
+)
+_LICENSE_LABEL_BY_CODE: dict[str, str] = dict(IMAGE_LICENSE_OPTIONS)
+
+
+def format_image_license_label(code: str) -> str:
+    """Return a human-readable display label for a RailARC XMP license value."""
+    cleaned = (code or "").strip()
+    if not cleaned:
+        return ""
+    return _LICENSE_LABEL_BY_CODE.get(cleaned, cleaned)
+
 XMPMETA_NS = "adobe:ns:meta/"
 RDF_NS = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"
 
@@ -250,6 +271,8 @@ def _build_railarc_description(meta: PhotoMetadata) -> ET.Element:
         desc.set(_qname(RAILARC_NS, "ContributorName"), meta.contributor_name.strip())
     if meta.contributor_user_id.strip():
         desc.set(_qname(RAILARC_NS, "ContributorUserId"), meta.contributor_user_id.strip())
+    if meta.license.strip():
+        desc.set(_qname(RAILARC_NS, "License"), meta.license.strip())
 
     # Store Notes as a child element so multi-line text preserves newlines cleanly
     notes_clean = meta.notes.strip()
@@ -481,6 +504,7 @@ def read_railarc_xmp(jpeg_path: Path) -> PhotoMetadata | None:
     notes = ""
     contributor_name = ""
     contributor_user_id = ""
+    image_license = ""
     other_equipment: list[EquipmentEntry] = []
     seen_other: set[EquipmentEntry] = set()
 
@@ -506,6 +530,7 @@ def read_railarc_xmp(jpeg_path: Path) -> PhotoMetadata | None:
         notes = _get_railarc_scalar(desc, "Notes") or notes
         contributor_name = _get_railarc_scalar(desc, "ContributorName") or contributor_name
         contributor_user_id = _get_railarc_scalar(desc, "ContributorUserId") or contributor_user_id
+        image_license = _get_railarc_scalar(desc, "License") or image_license
 
         other_el = desc.find(_qname(RAILARC_NS, "OtherEquipment"))
         if other_el is not None:
@@ -537,6 +562,7 @@ def read_railarc_xmp(jpeg_path: Path) -> PhotoMetadata | None:
         notes=notes,
         contributor_name=contributor_name,
         contributor_user_id=contributor_user_id,
+        license=image_license,
     )
 
 

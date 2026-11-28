@@ -77,6 +77,7 @@ def test_write_and_read_railarc_xmp_lossless_round_trip(tmp_path: Path) -> None:
         notes="Grande Gold paint\nWestbound manifest",
         contributor_name="Nathan Holmes",
         contributor_user_id="1042",
+        license="CC-BY-NC-SA-4.0",
     )
 
     orig_xmp = write_railarc_xmp(jpg, meta)
@@ -105,6 +106,7 @@ def test_write_and_read_railarc_xmp_lossless_round_trip(tmp_path: Path) -> None:
     assert railarc_xml is not None
     assert "DRGW" in railarc_xml
     assert 'EquipmentNumber="5371"' in railarc_xml
+    assert 'License="CC-BY-NC-SA-4.0"' in railarc_xml
     assert "Nathan Holmes" in railarc_xml
     assert "154209" in railarc_xml
     assert "Grande Gold paint" in railarc_xml

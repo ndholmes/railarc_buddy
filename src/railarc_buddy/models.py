@@ -32,6 +32,7 @@ class PhotoMetadata:
     notes: str = ""
     contributor_name: str = ""
     contributor_user_id: str = ""
+    license: str = ""
 
 
 @dataclass

@@ -69,6 +69,7 @@ from railarc_buddy.ui.thumbnail_strip import ThumbnailStripWidget
 from railarc_buddy.ui.workers import CsvGeocodeWorker, GeminiWorker, GeocodeWorker
 from railarc_buddy.ui.xmp_dialog import XmpInspectorDialog
 from railarc_buddy.xmp_service import (
+    DEFAULT_IMAGE_LICENSE,
     read_railarc_xmp,
     restore_xmp_segment,
     write_railarc_xmp,
@@ -123,6 +124,10 @@ class MainWindow(QMainWindow):
         )
         self._contributor_user_id: str = str(
             self._settings.value("xmp/contributor_user_id", "") or ""
+        )
+        self._image_license: str = (
+            str(self._settings.value("xmp/image_license", DEFAULT_IMAGE_LICENSE) or "")
+            or DEFAULT_IMAGE_LICENSE
         )
 
         # Directory & image state
@@ -666,6 +671,7 @@ class MainWindow(QMainWindow):
             xmp_enabled=self._xmp_enabled,
             contributor_name=self._contributor_name,
             contributor_user_id=self._contributor_user_id,
+            image_license=self._image_license,
             config_file=self._settings.fileName(),
             parent=self,
         )
@@ -690,6 +696,7 @@ class MainWindow(QMainWindow):
             self._xmp_enabled = bool(vals["xmp_enabled"])
             self._contributor_name = str(vals["contributor_name"])
             self._contributor_user_id = str(vals["contributor_user_id"])
+            self._image_license = str(vals["image_license"])
             self._loupe_diameter = int(vals["loupe_diameter"])
             self._auto_advance = bool(vals["auto_advance"])
 
@@ -702,6 +709,7 @@ class MainWindow(QMainWindow):
             self._settings.setValue("xmp/enabled", self._xmp_enabled)
             self._settings.setValue("xmp/contributor_name", self._contributor_name)
             self._settings.setValue("xmp/contributor_user_id", self._contributor_user_id)
+            self._settings.setValue("xmp/image_license", self._image_license)
             self._settings.setValue("viewer/loupe_diameter", self._loupe_diameter)
             self._settings.setValue("workflow/auto_advance", self._auto_advance)
             self._settings.sync()
@@ -1812,6 +1820,7 @@ class MainWindow(QMainWindow):
             notes=self.notes_edit.toPlainText().strip(),
             contributor_name=self._contributor_name,
             contributor_user_id=self._contributor_user_id,
+            license=self._image_license,
         )
 
     def _update_preview(self) -> None:

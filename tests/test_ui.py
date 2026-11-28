@@ -179,6 +179,7 @@ def test_settings_dialog_gps_csv_fields(qapp, tmp_path: Path) -> None:
         xmp_enabled=True,
         contributor_name="Nathan Holmes",
         contributor_user_id="1042",
+        image_license="CC-BY-SA-4.0",
     )
     try:
         vals = dlg.values()
@@ -189,6 +190,8 @@ def test_settings_dialog_gps_csv_fields(qapp, tmp_path: Path) -> None:
         assert vals["xmp_enabled"] is True
         assert vals["contributor_name"] == "Nathan Holmes"
         assert vals["contributor_user_id"] == "1042"
+        assert vals["image_license"] == "CC-BY-SA-4.0"
+        assert dlg.image_license_combo.count() == 6
     finally:
         dlg.close()
 
@@ -627,6 +630,7 @@ def test_main_window_embeds_reads_updates_and_undoes_railarc_xmp(qapp, tmp_path:
     settings.setValue("xmp/enabled", True)
     settings.setValue("xmp/contributor_name", "Nathan Holmes")
     settings.setValue("xmp/contributor_user_id", "1042")
+    settings.setValue("xmp/image_license", "CC-BY-ND-4.0")
     settings.sync()
 
     win = MainWindow(initial_dir=photos_dir, config_path=conf_file)
@@ -666,6 +670,7 @@ def test_main_window_embeds_reads_updates_and_undoes_railarc_xmp(qapp, tmp_path:
         assert xmp1.country == "US"
         assert xmp1.contributor_name == "Nathan Holmes"
         assert xmp1.contributor_user_id == "1042"
+        assert xmp1.license == "CC-BY-ND-4.0"
         assert xmp1.other_equipment == [
             EquipmentEntry("SP", "8241"),
             EquipmentEntry("TTX", "154209"),
@@ -729,6 +734,7 @@ def test_xmp_inspector_dialog_and_menu_shortcut(qapp, tmp_path: Path) -> None:
             notes="Morning light at Pueblo yard",
             contributor_name="Nathan Holmes",
             contributor_user_id="1042",
+            license="CC-BY-NC-ND-4.0",
         ),
     )
 
@@ -754,6 +760,7 @@ def test_xmp_inspector_dialog_and_menu_shortcut(qapp, tmp_path: Path) -> None:
         assert dlg._field_labels["other"].text() == "SP 8241"
         assert dlg._field_labels["notes"].text() == "Morning light at Pueblo yard"
         assert "1042" in dlg._field_labels["contributor"].text()
+        assert "BY-NC-ND" in dlg._field_labels["license"].text()
     finally:
         dlg.close()
 
