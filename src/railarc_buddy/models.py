@@ -73,6 +73,43 @@ class GeocodeResult:
 
 
 @dataclass
+class GeminiTiming:
+    """Lightweight phase-by-phase timing and token diagnostics for a Gemini call."""
+
+    model: str = ""
+    import_ms: float = 0.0
+    prep_ms: float = 0.0
+    client_ms: float = 0.0
+    api_ms: float = 0.0
+    parse_ms: float = 0.0
+    total_ms: float = 0.0
+    orig_width: int = 0
+    orig_height: int = 0
+    upload_width: int = 0
+    upload_height: int = 0
+    upload_bytes: int = 0
+    prompt_tokens: int | None = None
+    thoughts_tokens: int | None = None
+    output_tokens: int | None = None
+    total_tokens: int | None = None
+    traffic_type: str = ""
+
+
+@dataclass
+class GeminiTimingEntry:
+    """Session log entry for one Gemini detection request (for user-shareable diagnostics)."""
+
+    timestamp: str
+    filename: str
+    trigger: str  # "manual", "auto", or "prefetch"
+    model: str
+    status: str  # "ok" or "error"
+    wall_ms: float
+    timing: GeminiTiming | None = None
+    error: str = ""
+
+
+@dataclass
 class DetectionResult:
     """Reporting mark and equipment number detected by Gemini."""
 
@@ -81,6 +118,7 @@ class DetectionResult:
     confidence: str = "medium"
     notes: str = ""
     other_equipment: list[EquipmentEntry] = field(default_factory=list)
+    timing: GeminiTiming | None = None
 
 
 @dataclass

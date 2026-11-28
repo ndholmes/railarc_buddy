@@ -4,8 +4,9 @@
 
 from __future__ import annotations
 
+import time
 import warnings
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 
 from PySide6.QtCore import QDate, QRegularExpression, Qt, QTimer
@@ -40,6 +41,8 @@ from railarc_buddy.config import open_settings
 from railarc_buddy.exif_service import extract_exif_info
 from railarc_buddy.gemini_service import (
     DEFAULT_GEMINI_MODEL,
+    format_timing_brief,
+    format_timing_detail,
     normalize_model_name,
     resolve_api_key,
 )
@@ -50,6 +53,7 @@ from railarc_buddy.gps_track_service import (
 from railarc_buddy.models import (
     DetectionResult,
     ExifInfo,
+    GeminiTimingEntry,
     GeocodeResult,
     GpsInterpolationResult,
     PhotoMetadata,
@@ -68,6 +72,7 @@ from railarc_buddy.naming import (
 from railarc_buddy.ui.image_viewer import HoverZoomImageViewer
 from railarc_buddy.ui.settings_dialog import SettingsDialog
 from railarc_buddy.ui.thumbnail_strip import ThumbnailStripWidget
+from railarc_buddy.ui.timing_dialog import GeminiTimingDialog
 from railarc_buddy.ui.workers import CsvGeocodeWorker, GeminiWorker, GeocodeWorker
 from railarc_buddy.ui.xmp_dialog import XmpInspectorDialog
 from railarc_buddy.xmp_service import (
@@ -159,6 +164,8 @@ class MainWindow(QMainWindow):
         self._geocode_auto_fill: dict[int, bool] = {}
         self._csv_geocode_opts: dict[int, tuple[bool, bool]] = {}
         self._gemini_auto_triggered: dict[int, bool] = {}
+        self._gemini_req_meta: dict[int, tuple[float, str, str]] = {}
+        self._gemini_timing_log: list[GeminiTimingEntry] = []
         self._gemini_cache: dict[Path, DetectionResult] = {}
         self._gemini_inflight: dict[Path, int] = {}
         self._scrub_gemini_timer = QTimer(self)
@@ -238,6 +245,10 @@ class MainWindow(QMainWindow):
         self._inspect_xmp_action.setShortcut(QKeySequence("Ctrl+I"))
         self._inspect_xmp_action.triggered.connect(self.inspect_xmp)
         view_menu.addAction(self._inspect_xmp_action)
+
+        self._gemini_timing_action = QAction("&Gemini Timing Log...", self)
+        self._gemini_timing_action.triggered.connect(self.show_gemini_timing_log)
+        view_menu.addAction(self._gemini_timing_action)
 
         help_menu = menu_bar.addMenu("&Help")
         about_action = QAction("&About RailARC Buddy", self)
@@ -390,6 +401,9 @@ class MainWindow(QMainWindow):
 
         self.gemini_status_label = QLabel("")
         self.gemini_status_label.setWordWrap(True)
+        self.gemini_status_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
         self.gemini_status_label.setStyleSheet("color: #6b7280; font-size: 11px;")
         equip_form.addRow("", self.gemini_status_label)
 
@@ -833,6 +847,14 @@ class MainWindow(QMainWindow):
         )
         dlg.exec()
 
+    def show_gemini_timing_log(self, _checked: bool = False) -> None:
+        dlg = GeminiTimingDialog(
+            self._gemini_timing_log,
+            configured_model=self._gemini_model,
+            parent=self,
+        )
+        dlg.exec()
+
     def show_about_dialog(self) -> None:
         QMessageBox.about(
             self,
@@ -1026,6 +1048,7 @@ class MainWindow(QMainWindow):
         self._current_gps_source = ""
         self.apply_gps_btn.setEnabled(False)
         self.gps_status_label.setToolTip("")
+        self.gemini_status_label.setToolTip("")
 
         exif_date_str = (
             f"{self._current_exif.photo_date.day}-"
@@ -1532,6 +1555,8 @@ class MainWindow(QMainWindow):
             api_key=self._api_key,
             model=self._gemini_model,
         )
+        trigger = "prefetch" if not is_active else ("auto" if auto_triggered else "manual")
+        self._gemini_req_meta[req_id] = (time.perf_counter(), trigger, self._gemini_model)
         self._gemini_auto_triggered[req_id] = auto_triggered
         worker.finished_detect.connect(
             self._on_gemini_finished, Qt.ConnectionType.QueuedConnection
@@ -1594,6 +1619,14 @@ class MainWindow(QMainWindow):
         summary = f"Confidence: {result.confidence}"
         if from_cache:
             summary = f"{summary} (cached)"
+        if result.timing is not None:
+            summary = f"{summary} · {format_timing_brief(result.timing)}"
+            self.gemini_status_label.setToolTip(
+                format_timing_detail(result.timing)
+                + "\n\nOpen View → Gemini Timing Log... to copy a full report."
+            )
+        else:
+            self.gemini_status_label.setToolTip("")
         if result.notes:
             summary = f"{summary} — {result.notes}"
         self.gemini_status_label.setText(summary)
@@ -1649,6 +1682,11 @@ class MainWindow(QMainWindow):
         if self.auto_gemini_check.isChecked():
             self._prefetch_next_gemini_image()
 
+    def _record_gemini_timing(self, entry: GeminiTimingEntry) -> None:
+        self._gemini_timing_log.append(entry)
+        if len(self._gemini_timing_log) > 100:
+            del self._gemini_timing_log[:-100]
+
     def _on_gemini_finished(
         self,
         request_id: int,
@@ -1660,6 +1698,21 @@ class MainWindow(QMainWindow):
         stored_auto = self._gemini_auto_triggered.pop(request_id, False)
         if auto_triggered is None:
             auto_triggered = stored_auto
+        meta = self._gemini_req_meta.pop(request_id, None)
+        if meta is not None:
+            started_at, trigger, req_model = meta
+            wall_ms = (time.perf_counter() - started_at) * 1000.0
+            self._record_gemini_timing(
+                GeminiTimingEntry(
+                    timestamp=datetime.now().strftime("%H:%M:%S"),
+                    filename=image_path.name,
+                    trigger=trigger,
+                    model=result.timing.model if result.timing else req_model,
+                    status="ok",
+                    wall_ms=wall_ms,
+                    timing=result.timing,
+                )
+            )
         if self._gemini_inflight.get(image_path) == request_id:
             del self._gemini_inflight[image_path]
 
@@ -1676,6 +1729,22 @@ class MainWindow(QMainWindow):
 
     def _on_gemini_failed(self, request_id: int, image_path: Path, error: str) -> None:
         self._gemini_auto_triggered.pop(request_id, None)
+        meta = self._gemini_req_meta.pop(request_id, None)
+        if meta is not None:
+            started_at, trigger, req_model = meta
+            wall_ms = (time.perf_counter() - started_at) * 1000.0
+            safe_error = error.replace(self._api_key, "***") if self._api_key else error
+            self._record_gemini_timing(
+                GeminiTimingEntry(
+                    timestamp=datetime.now().strftime("%H:%M:%S"),
+                    filename=image_path.name,
+                    trigger=trigger,
+                    model=req_model,
+                    status="error",
+                    wall_ms=wall_ms,
+                    error=safe_error[:200],
+                )
+            )
         if self._gemini_inflight.get(image_path) == request_id:
             del self._gemini_inflight[image_path]
 

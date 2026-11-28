@@ -81,3 +81,64 @@ def test_gemini_model_defaults_and_legacy_upgrade() -> None:
     assert normalize_model_name("gemini-2.5-flash") == "gemini-3.8-flash"
     assert normalize_model_name("gemini-2.0-flash") == "gemini-3.8-flash"
     assert normalize_model_name("gemini-4-hydrogen") == "gemini-4-hydrogen"
+
+
+def test_gemini_timing_formatting_and_report() -> None:
+    from railarc_buddy.gemini_service import (
+        format_timing_brief,
+        format_timing_detail,
+        format_timing_report,
+    )
+    from railarc_buddy.models import GeminiTiming, GeminiTimingEntry
+
+    t = GeminiTiming(
+        model="gemini-3.8-flash",
+        import_ms=12.0,
+        prep_ms=180.0,
+        client_ms=8.0,
+        api_ms=7420.0,
+        parse_ms=1.5,
+        total_ms=7621.5,
+        orig_width=6000,
+        orig_height=4000,
+        upload_width=2048,
+        upload_height=1365,
+        upload_bytes=312 * 1024,
+        prompt_tokens=1150,
+        thoughts_tokens=840,
+        output_tokens=48,
+        total_tokens=2038,
+        traffic_type="ON_DEMAND",
+    )
+
+    brief = format_timing_brief(t)
+    assert "7.62s" in brief
+    assert "prep 0.18s" in brief
+    assert "API 7.42s" in brief
+    assert "think 840 tok" in brief
+
+    detail = format_timing_detail(t)
+    assert "6000x4000 -> 2048x1365" in detail
+    assert "312 KB" in detail
+    assert "thoughts=840" in detail
+    assert "ON_DEMAND" in detail
+
+    report = format_timing_report(
+        [
+            GeminiTimingEntry(
+                timestamp="20:15:00",
+                filename="IMG_001.jpg",
+                trigger="manual",
+                model="gemini-3.8-flash",
+                status="ok",
+                wall_ms=7650.0,
+                timing=t,
+            )
+        ],
+        configured_model="gemini-3.8-flash",
+    )
+    assert "Gemini Timing Report" in report
+    assert "IMG_001.jpg" in report
+    assert "api=7.42s" in report
+    assert "think=840" in report
+    assert "Think:  avg=840 tok" in report

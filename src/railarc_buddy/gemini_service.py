@@ -7,14 +7,24 @@ from __future__ import annotations
 import io
 import json
 import os
+import platform
 import re
+import statistics
+import sys
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 
 from PIL import Image, ImageOps
 
-from railarc_buddy.models import DetectionResult, EquipmentEntry
+from railarc_buddy import __version__
+from railarc_buddy.models import (
+    DetectionResult,
+    EquipmentEntry,
+    GeminiTiming,
+    GeminiTimingEntry,
+)
 from railarc_buddy.naming import normalize_equipment_number, normalize_reporting_mark
 
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
@@ -81,17 +91,28 @@ def resolve_api_key(override_key: str = "") -> str:
     )
 
 
-def _prepare_jpeg_bytes(image_path: Path, max_dimension: int = 2048) -> bytes:
-    """Load, auto-orient, resize if huge, and encode as JPEG bytes."""
+def _prepare_jpeg_payload(
+    image_path: Path,
+    max_dimension: int = 2048,
+) -> tuple[bytes, tuple[int, int], tuple[int, int]]:
+    """Load, auto-orient, resize if huge, and encode as JPEG bytes with dimensions."""
     with Image.open(image_path) as img:
+        orig_size = img.size
         img = ImageOps.exif_transpose(img)
         if img.mode not in ("RGB", "L"):
             img = img.convert("RGB")
         if max(img.size) > max_dimension:
             img.thumbnail((max_dimension, max_dimension), Image.Resampling.LANCZOS)
+        upload_size = img.size
         buf = io.BytesIO()
         img.save(buf, format="JPEG", quality=88)
-        return buf.getvalue()
+        return buf.getvalue(), orig_size, upload_size
+
+
+def _prepare_jpeg_bytes(image_path: Path, max_dimension: int = 2048) -> bytes:
+    """Load, auto-orient, resize if huge, and encode as JPEG bytes."""
+    data, _, _ = _prepare_jpeg_payload(image_path, max_dimension=max_dimension)
+    return data
 
 
 def _parse_response_json(raw_text: str) -> DetectionResult:
@@ -153,6 +174,8 @@ def detect_reporting_marks(
     on_client_created: Callable[[object], None] | None = None,
 ) -> DetectionResult:
     """Send an image to Gemini and return detected reporting mark & equipment number."""
+    t_start = time.perf_counter()
+
     if cancel_event is not None and cancel_event.is_set():
         raise GeminiCancelledError("Gemini detection cancelled.")
 
@@ -163,6 +186,7 @@ def detect_reporting_marks(
             "variable or enter a key in Settings."
         )
 
+    t_import0 = time.perf_counter()
     try:
         from google import genai
         from google.genai import types
@@ -171,21 +195,29 @@ def detect_reporting_marks(
             "The 'google-genai' package is not installed. "
             "Install it with: pip install google-genai"
         ) from exc
+    import_ms = (time.perf_counter() - t_import0) * 1000.0
 
-    image_bytes = _prepare_jpeg_bytes(image_path)
+    t_prep0 = time.perf_counter()
+    image_bytes, orig_size, upload_size = _prepare_jpeg_payload(image_path)
+    prep_ms = (time.perf_counter() - t_prep0) * 1000.0
+
     if cancel_event is not None and cancel_event.is_set():
         raise GeminiCancelledError("Gemini detection cancelled.")
 
+    resolved_model = normalize_model_name(model)
+    t_client0 = time.perf_counter()
     http_options = types.HttpOptions(timeout=timeout_ms) if timeout_ms > 0 else None
     client = genai.Client(api_key=resolved_key, http_options=http_options)
+    client_ms = (time.perf_counter() - t_client0) * 1000.0
     if on_client_created is not None:
         on_client_created(client)
 
     try:
         if cancel_event is not None and cancel_event.is_set():
             raise GeminiCancelledError("Gemini detection cancelled.")
+        t_api0 = time.perf_counter()
         response = client.models.generate_content(
-            model=normalize_model_name(model),
+            model=resolved_model,
             contents=[
                 types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg"),
                 _PROMPT,
@@ -195,6 +227,7 @@ def detect_reporting_marks(
                 temperature=0.1,
             ),
         )
+        api_ms = (time.perf_counter() - t_api0) * 1000.0
     finally:
         try:
             client.close()
@@ -204,8 +237,171 @@ def detect_reporting_marks(
     if cancel_event is not None and cancel_event.is_set():
         raise GeminiCancelledError("Gemini detection cancelled.")
 
+    t_parse0 = time.perf_counter()
     text = getattr(response, "text", None) or ""
     if not text.strip():
         raise RuntimeError("Gemini returned an empty response.")
 
-    return _parse_response_json(text)
+    result = _parse_response_json(text)
+    parse_ms = (time.perf_counter() - t_parse0) * 1000.0
+    total_ms = (time.perf_counter() - t_start) * 1000.0
+
+    usage = getattr(response, "usage_metadata", None)
+    traffic_raw = getattr(usage, "traffic_type", None) if usage is not None else None
+    traffic_str = (
+        getattr(traffic_raw, "name", None) or str(traffic_raw)
+        if traffic_raw is not None
+        else ""
+    )
+
+    result.timing = GeminiTiming(
+        model=resolved_model,
+        import_ms=import_ms,
+        prep_ms=prep_ms,
+        client_ms=client_ms,
+        api_ms=api_ms,
+        parse_ms=parse_ms,
+        total_ms=total_ms,
+        orig_width=orig_size[0],
+        orig_height=orig_size[1],
+        upload_width=upload_size[0],
+        upload_height=upload_size[1],
+        upload_bytes=len(image_bytes),
+        prompt_tokens=getattr(usage, "prompt_token_count", None) if usage is not None else None,
+        thoughts_tokens=getattr(usage, "thoughts_token_count", None) if usage is not None else None,
+        output_tokens=(
+            getattr(usage, "candidates_token_count", None) if usage is not None else None
+        ),
+        total_tokens=getattr(usage, "total_token_count", None) if usage is not None else None,
+        traffic_type=traffic_str,
+    )
+    return result
+
+
+def format_timing_brief(timing: GeminiTiming) -> str:
+    """Short inline summary suitable for the right-hand Gemini status line."""
+    parts = [f"prep {timing.prep_ms / 1000.0:.2f}s", f"API {timing.api_ms / 1000.0:.2f}s"]
+    if timing.thoughts_tokens:
+        parts.append(f"think {timing.thoughts_tokens} tok")
+    return f"{timing.total_ms / 1000.0:.2f}s ({', '.join(parts)})"
+
+
+def format_timing_detail(timing: GeminiTiming) -> str:
+    """Multi-line breakdown suitable for tooltips and diagnostics."""
+    kb = timing.upload_bytes / 1024.0
+    lines = [
+        f"Model: {timing.model}",
+        (
+            f"Total: {timing.total_ms / 1000.0:.2f}s "
+            f"(import {timing.import_ms:.0f}ms, prep {timing.prep_ms:.0f}ms, "
+            f"client {timing.client_ms:.0f}ms, API {timing.api_ms:.0f}ms, "
+            f"parse {timing.parse_ms:.0f}ms)"
+        ),
+        (
+            f"Image: {timing.orig_width}x{timing.orig_height} -> "
+            f"{timing.upload_width}x{timing.upload_height} ({kb:.0f} KB JPEG)"
+        ),
+    ]
+    tok_parts: list[str] = []
+    if timing.prompt_tokens is not None:
+        tok_parts.append(f"prompt={timing.prompt_tokens}")
+    if timing.thoughts_tokens is not None:
+        tok_parts.append(f"thoughts={timing.thoughts_tokens}")
+    if timing.output_tokens is not None:
+        tok_parts.append(f"out={timing.output_tokens}")
+    if timing.total_tokens is not None:
+        tok_parts.append(f"total={timing.total_tokens}")
+    if tok_parts:
+        lines.append("Tokens: " + ", ".join(tok_parts))
+    if timing.traffic_type:
+        lines.append(f"Traffic: {timing.traffic_type}")
+    return "\n".join(lines)
+
+
+def format_timing_report(
+    entries: list[GeminiTimingEntry],
+    *,
+    configured_model: str = DEFAULT_GEMINI_MODEL,
+) -> str:
+    """Build a shareable, key-free plain-text timing report for troubleshooting."""
+    lines = [
+        f"RailARC Buddy {__version__} — Gemini Timing Report",
+        f"OS: {platform.platform()}",
+        f"Python: {sys.version.split()[0]}",
+        f"Configured model: {configured_model}",
+        f"Recorded calls: {len(entries)}",
+        "",
+    ]
+
+    if not entries:
+        lines.append("No Gemini calls recorded in this session yet.")
+        lines.append("Run Detect with Gemini (Ctrl+D) on a few photos, then reopen this dialog.")
+        return "\n".join(lines)
+
+    ok_entries = [e for e in entries if e.status == "ok"]
+    if ok_entries:
+        totals = [
+            e.timing.total_ms if e.timing is not None else e.wall_ms for e in ok_entries
+        ]
+        preps = [e.timing.prep_ms for e in ok_entries if e.timing is not None]
+        apis = [e.timing.api_ms for e in ok_entries if e.timing is not None]
+        thoughts = [
+            e.timing.thoughts_tokens
+            for e in ok_entries
+            if e.timing is not None and e.timing.thoughts_tokens is not None
+        ]
+        lines.append("Summary (successful calls):")
+        lines.append(
+            f"  Total:  min={min(totals)/1000:.2f}s  "
+            f"median={statistics.median(totals)/1000:.2f}s  "
+            f"avg={statistics.mean(totals)/1000:.2f}s  "
+            f"max={max(totals)/1000:.2f}s"
+        )
+        if preps:
+            lines.append(
+                f"  Prep:   avg={statistics.mean(preps):.0f}ms  max={max(preps):.0f}ms"
+            )
+        if apis:
+            lines.append(
+                f"  API:    avg={statistics.mean(apis)/1000:.2f}s  max={max(apis)/1000:.2f}s"
+            )
+        if thoughts:
+            lines.append(
+                f"  Think:  avg={statistics.mean(thoughts):.0f} tok  max={max(thoughts)} tok"
+            )
+        lines.append("")
+
+    lines.append("Per-call log (oldest to newest):")
+    for idx, entry in enumerate(entries, start=1):
+        t = entry.timing
+        if entry.status == "ok" and t is not None:
+            kb = t.upload_bytes / 1024.0
+            tok = []
+            if t.prompt_tokens is not None:
+                tok.append(f"in={t.prompt_tokens}")
+            if t.thoughts_tokens is not None:
+                tok.append(f"think={t.thoughts_tokens}")
+            if t.output_tokens is not None:
+                tok.append(f"out={t.output_tokens}")
+            tok_str = f" tok({','.join(tok)})" if tok else ""
+            traffic_str = f" traffic={t.traffic_type}" if t.traffic_type else ""
+            lines.append(
+                f"#{idx:02d} [{entry.timestamp}] {entry.trigger:<8} OK   "
+                f"total={t.total_ms/1000:.2f}s (wall={entry.wall_ms/1000:.2f}s) "
+                f"import={t.import_ms:.0f}ms prep={t.prep_ms:.0f}ms "
+                f"client={t.client_ms:.0f}ms api={t.api_ms/1000:.2f}s parse={t.parse_ms:.0f}ms | "
+                f"{t.orig_width}x{t.orig_height}->{t.upload_width}x{t.upload_height} {kb:.0f}KB"
+                f"{tok_str}{traffic_str} | {t.model} | {entry.filename}"
+            )
+        elif entry.status == "ok":
+            lines.append(
+                f"#{idx:02d} [{entry.timestamp}] {entry.trigger:<8} OK   "
+                f"wall={entry.wall_ms/1000:.2f}s | {entry.model} | {entry.filename}"
+            )
+        else:
+            lines.append(
+                f"#{idx:02d} [{entry.timestamp}] {entry.trigger:<8} ERR  "
+                f"wall={entry.wall_ms/1000:.2f}s | {entry.model} | {entry.filename} | {entry.error}"
+            )
+
+    return "\n".join(lines)

@@ -1022,3 +1022,78 @@ def test_close_window_while_gemini_worker_running(
     finally:
         unblock_event.set()
         clear_track_cache()
+
+
+def test_gemini_timing_log_display_and_dialog(
+    qapp,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from railarc_buddy.models import GeminiTiming
+    from railarc_buddy.ui.timing_dialog import GeminiTimingDialog
+
+    photos_dir = tmp_path / "photos"
+    photos_dir.mkdir()
+    p1 = photos_dir / "IMG_001.jpg"
+    _make_sample_jpeg(p1, "2021:10:07 09:00:00")
+
+    def _fake_detect(image_path: Path, *, api_key: str = "", model: str = "") -> DetectionResult:
+        return DetectionResult(
+            reporting_mark="UP",
+            equipment_number="1989",
+            confidence="high",
+            notes="Clear nose number",
+            timing=GeminiTiming(
+                model="gemini-3.8-flash",
+                import_ms=5.0,
+                prep_ms=140.0,
+                client_ms=6.0,
+                api_ms=6850.0,
+                parse_ms=1.0,
+                total_ms=7002.0,
+                orig_width=4000,
+                orig_height=3000,
+                upload_width=2048,
+                upload_height=1536,
+                upload_bytes=280 * 1024,
+                prompt_tokens=1100,
+                thoughts_tokens=620,
+                output_tokens=42,
+                total_tokens=1762,
+            ),
+        )
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr("railarc_buddy.ui.workers.detect_reporting_marks", _fake_detect)
+
+    win = MainWindow(initial_dir=photos_dir, config_path=tmp_path / "test.conf")
+    try:
+        win.run_gemini_detection()
+        _wait_for_workers(qapp, win)
+
+        # Inline status line shows brief timing breakdown + tooltip has full detail
+        assert "7.00s" in win.gemini_status_label.text()
+        assert "prep 0.14s" in win.gemini_status_label.text()
+        assert "API 6.85s" in win.gemini_status_label.text()
+        assert "think 620 tok" in win.gemini_status_label.text()
+        assert "4000x3000 -> 2048x1536" in win.gemini_status_label.toolTip()
+
+        # Timing log recorded the call and GeminiTimingDialog renders a copyable report
+        assert len(win._gemini_timing_log) == 1
+        dlg = GeminiTimingDialog(win._gemini_timing_log, configured_model=win._gemini_model)
+        try:
+            report_text = dlg.report_edit.toPlainText()
+            assert "IMG_001.jpg" in report_text
+            assert "api=6.85s" in report_text
+            assert "think=620" in report_text
+            assert "test-key" not in report_text
+            assert str(photos_dir) not in report_text
+
+            dlg.clear_btn.click()
+            assert len(win._gemini_timing_log) == 0
+            assert "No Gemini calls recorded" in dlg.report_edit.toPlainText()
+        finally:
+            dlg.close()
+    finally:
+        win.close()
+        clear_track_cache()
