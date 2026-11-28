@@ -4,12 +4,14 @@
 
 from __future__ import annotations
 
+import warnings
 from datetime import date
 from pathlib import Path
 
 from PySide6.QtCore import QDate, QRegularExpression, Qt, QTimer
 from PySide6.QtGui import QAction, QKeySequence, QRegularExpressionValidator, QShortcut
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QDateEdit,
@@ -154,6 +156,9 @@ class MainWindow(QMainWindow):
         self._active_geocode_request_id = 0
         self._active_gemini_request_id = 0
         self._active_workers: set = set()
+        self._geocode_auto_fill: dict[int, bool] = {}
+        self._csv_geocode_opts: dict[int, tuple[bool, bool]] = {}
+        self._gemini_auto_triggered: dict[int, bool] = {}
         self._gemini_cache: dict[Path, DetectionResult] = {}
         self._gemini_inflight: dict[Path, int] = {}
         self._scrub_gemini_timer = QTimer(self)
@@ -167,6 +172,10 @@ class MainWindow(QMainWindow):
         self._build_shortcuts()
         self._restore_window_state()
         self._refresh_ui_state()
+
+        app = QApplication.instance()
+        if app is not None:
+            app.aboutToQuit.connect(self._stop_all_workers)
 
         if initial_dir and initial_dir.is_dir():
             self.load_directory(initial_dir)
@@ -666,14 +675,46 @@ class MainWindow(QMainWindow):
         self._settings.setValue("workflow/auto_advance", self._auto_advance)
         self._settings.sync()
 
-        self.thumbnail_strip.shutdown()
+        app = QApplication.instance()
+        if app is not None:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                try:
+                    app.aboutToQuit.disconnect(self._stop_all_workers)
+                except Exception:
+                    pass
 
-        # Wait briefly for any running background threads to finish cleanly
-        for worker in list(self._active_workers):
-            if worker.isRunning():
-                worker.wait(3000)
+        self.thumbnail_strip.shutdown()
+        self._stop_all_workers()
 
         super().closeEvent(event)
+
+    def _stop_all_workers(self) -> None:
+        """Cooperatively cancel and disconnect all in-flight background workers."""
+        workers = list(self._active_workers)
+        self._active_workers.clear()
+        for worker in workers:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                try:
+                    worker.finished.disconnect(self._on_worker_finished)
+                except Exception:
+                    pass
+                for sig_name in (
+                    "finished_detect",
+                    "failed_detect",
+                    "finished_geocode",
+                    "failed_geocode",
+                    "finished_csv_geocode",
+                    "failed_csv_geocode",
+                ):
+                    sig = getattr(worker, sig_name, None)
+                    if sig is not None:
+                        try:
+                            sig.disconnect()
+                        except Exception:
+                            pass
+            worker.stop(timeout_ms=150)
 
     def open_settings(self) -> None:
         dlg = SettingsDialog(
@@ -1240,8 +1281,12 @@ class MainWindow(QMainWindow):
 
     def _register_worker(self, worker) -> None:
         self._active_workers.add(worker)
-        worker.finished.connect(lambda: self._active_workers.discard(worker))
-        worker.finished.connect(worker.deleteLater)
+        worker.finished.connect(self._on_worker_finished, Qt.ConnectionType.QueuedConnection)
+
+    def _on_worker_finished(self) -> None:
+        worker = self.sender()
+        if worker is not None:
+            self._active_workers.discard(worker)
 
     def _start_geocode_worker(
         self,
@@ -1255,11 +1300,14 @@ class MainWindow(QMainWindow):
         req_id = self._request_counter
         self._active_geocode_request_id = req_id
 
-        worker = GeocodeWorker(req_id, image_path, lat, lon, parent=self)
+        worker = GeocodeWorker(req_id, image_path, lat, lon)
+        self._geocode_auto_fill[req_id] = auto_fill
         worker.finished_geocode.connect(
-            lambda rid, path, res: self._on_geocode_finished(rid, path, res, auto_fill)
+            self._on_geocode_finished, Qt.ConnectionType.QueuedConnection
         )
-        worker.failed_geocode.connect(self._on_geocode_failed)
+        worker.failed_geocode.connect(
+            self._on_geocode_failed, Qt.ConnectionType.QueuedConnection
+        )
         self._register_worker(worker)
         worker.start()
 
@@ -1284,25 +1332,13 @@ class MainWindow(QMainWindow):
             photo_dt,
             camera_tz=self._gps_csv_camera_tz,
             max_gap_minutes=self._gps_csv_max_gap_minutes,
-            parent=self,
         )
+        self._csv_geocode_opts[req_id] = (auto_fill, allow_sticky_fallback)
         worker.finished_csv_geocode.connect(
-            lambda rid, path, interp, res: self._on_csv_geocode_finished(
-                rid,
-                path,
-                interp,
-                res,
-                auto_fill,
-                allow_sticky_fallback,
-            )
+            self._on_csv_geocode_finished, Qt.ConnectionType.QueuedConnection
         )
         worker.failed_csv_geocode.connect(
-            lambda rid, path, err: self._on_csv_geocode_failed(
-                rid,
-                path,
-                err,
-                allow_sticky_fallback,
-            )
+            self._on_csv_geocode_failed, Qt.ConnectionType.QueuedConnection
         )
         self._register_worker(worker)
         worker.start()
@@ -1336,8 +1372,11 @@ class MainWindow(QMainWindow):
         request_id: int,
         image_path: Path,
         result: GeocodeResult | None,
-        auto_fill: bool,
+        auto_fill: bool | None = None,
     ) -> None:
+        stored_auto = self._geocode_auto_fill.pop(request_id, False)
+        if auto_fill is None:
+            auto_fill = stored_auto
         if request_id != self._active_geocode_request_id:
             return
         if self.current_image_path() != image_path:
@@ -1368,9 +1407,14 @@ class MainWindow(QMainWindow):
         image_path: Path,
         interp: GpsInterpolationResult | None,
         result: GeocodeResult | None,
-        auto_fill: bool,
-        allow_sticky_fallback: bool,
+        auto_fill: bool | None = None,
+        allow_sticky_fallback: bool | None = None,
     ) -> None:
+        stored_auto, stored_sticky = self._csv_geocode_opts.pop(request_id, (False, False))
+        if auto_fill is None:
+            auto_fill = stored_auto
+        if allow_sticky_fallback is None:
+            allow_sticky_fallback = stored_sticky
         if request_id != self._active_geocode_request_id:
             return
         if self.current_image_path() != image_path:
@@ -1420,6 +1464,7 @@ class MainWindow(QMainWindow):
             self._apply_cached_geocode()
 
     def _on_geocode_failed(self, request_id: int, image_path: Path, error: str) -> None:
+        self._geocode_auto_fill.pop(request_id, None)
         if request_id != self._active_geocode_request_id:
             return
         if self.current_image_path() != image_path:
@@ -1431,8 +1476,11 @@ class MainWindow(QMainWindow):
         request_id: int,
         image_path: Path,
         error: str,
-        allow_sticky_fallback: bool,
+        allow_sticky_fallback: bool | None = None,
     ) -> None:
+        _, stored_sticky = self._csv_geocode_opts.pop(request_id, (False, False))
+        if allow_sticky_fallback is None:
+            allow_sticky_fallback = stored_sticky
         if request_id != self._active_geocode_request_id:
             return
         if self.current_image_path() != image_path:
@@ -1483,17 +1531,14 @@ class MainWindow(QMainWindow):
             image_path,
             api_key=self._api_key,
             model=self._gemini_model,
-            parent=self,
         )
+        self._gemini_auto_triggered[req_id] = auto_triggered
         worker.finished_detect.connect(
-            lambda rid, path, res: self._on_gemini_finished(
-                rid,
-                path,
-                res,
-                auto_triggered=auto_triggered,
-            )
+            self._on_gemini_finished, Qt.ConnectionType.QueuedConnection
         )
-        worker.failed_detect.connect(self._on_gemini_failed)
+        worker.failed_detect.connect(
+            self._on_gemini_failed, Qt.ConnectionType.QueuedConnection
+        )
         self._register_worker(worker)
         worker.start()
         return req_id
@@ -1610,8 +1655,11 @@ class MainWindow(QMainWindow):
         image_path: Path,
         result: DetectionResult,
         *,
-        auto_triggered: bool = False,
+        auto_triggered: bool | None = None,
     ) -> None:
+        stored_auto = self._gemini_auto_triggered.pop(request_id, False)
+        if auto_triggered is None:
+            auto_triggered = stored_auto
         if self._gemini_inflight.get(image_path) == request_id:
             del self._gemini_inflight[image_path]
 
@@ -1627,6 +1675,7 @@ class MainWindow(QMainWindow):
         self._prefetch_next_gemini_image()
 
     def _on_gemini_failed(self, request_id: int, image_path: Path, error: str) -> None:
+        self._gemini_auto_triggered.pop(request_id, None)
         if self._gemini_inflight.get(image_path) == request_id:
             del self._gemini_inflight[image_path]
 

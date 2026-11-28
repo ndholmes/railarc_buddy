@@ -8,6 +8,8 @@ import io
 import json
 import os
 import re
+import threading
+from collections.abc import Callable
 from pathlib import Path
 
 from PIL import Image, ImageOps
@@ -16,6 +18,7 @@ from railarc_buddy.models import DetectionResult, EquipmentEntry
 from railarc_buddy.naming import normalize_equipment_number, normalize_reporting_mark
 
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
+DEFAULT_GEMINI_TIMEOUT_MS = 30_000
 
 AVAILABLE_GEMINI_MODELS: tuple[str, ...] = (
     "gemini-3.8-flash",
@@ -62,6 +65,10 @@ If you cannot determine a field, return an empty string for it (or [] for other_
 
 class GeminiConfigError(RuntimeError):
     """Raised when Gemini API credentials or SDK are not available."""
+
+
+class GeminiCancelledError(RuntimeError):
+    """Raised when an in-flight Gemini request is cancelled."""
 
 
 def resolve_api_key(override_key: str = "") -> str:
@@ -140,8 +147,15 @@ def detect_reporting_marks(
     image_path: Path,
     api_key: str = "",
     model: str = DEFAULT_GEMINI_MODEL,
+    *,
+    timeout_ms: int = DEFAULT_GEMINI_TIMEOUT_MS,
+    cancel_event: threading.Event | None = None,
+    on_client_created: Callable[[object], None] | None = None,
 ) -> DetectionResult:
     """Send an image to Gemini and return detected reporting mark & equipment number."""
+    if cancel_event is not None and cancel_event.is_set():
+        raise GeminiCancelledError("Gemini detection cancelled.")
+
     resolved_key = resolve_api_key(api_key)
     if not resolved_key:
         raise GeminiConfigError(
@@ -159,18 +173,36 @@ def detect_reporting_marks(
         ) from exc
 
     image_bytes = _prepare_jpeg_bytes(image_path)
-    client = genai.Client(api_key=resolved_key)
-    response = client.models.generate_content(
-        model=normalize_model_name(model),
-        contents=[
-            types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg"),
-            _PROMPT,
-        ],
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            temperature=0.1,
-        ),
-    )
+    if cancel_event is not None and cancel_event.is_set():
+        raise GeminiCancelledError("Gemini detection cancelled.")
+
+    http_options = types.HttpOptions(timeout=timeout_ms) if timeout_ms > 0 else None
+    client = genai.Client(api_key=resolved_key, http_options=http_options)
+    if on_client_created is not None:
+        on_client_created(client)
+
+    try:
+        if cancel_event is not None and cancel_event.is_set():
+            raise GeminiCancelledError("Gemini detection cancelled.")
+        response = client.models.generate_content(
+            model=normalize_model_name(model),
+            contents=[
+                types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg"),
+                _PROMPT,
+            ],
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                temperature=0.1,
+            ),
+        )
+    finally:
+        try:
+            client.close()
+        except Exception:
+            pass
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise GeminiCancelledError("Gemini detection cancelled.")
 
     text = getattr(response, "text", None) or ""
     if not text.strip():

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import gc
 import os
+import threading
 import time
 from pathlib import Path
 
@@ -928,4 +930,95 @@ def test_license_dropdown_notes_missing_and_unrecognized_xmp_licenses(qapp, tmp_
         assert win.license_combo.findData("Public Domain Custom") == -1
     finally:
         win.close()
+        clear_track_cache()
+
+
+def test_close_window_while_gemini_worker_running(
+    qapp,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from railarc_buddy.ui.workers import _LIVE_WORKERS
+
+    photos_dir = tmp_path / "photos"
+    photos_dir.mkdir()
+    p1 = photos_dir / "IMG_001.jpg"
+    _make_sample_jpeg(p1, "2021:10:07 09:00:00")
+
+    started_event = threading.Event()
+    unblock_event = threading.Event()
+    closed_clients: list[bool] = []
+    callback_called = False
+
+    class _FakeClient:
+        def close(self) -> None:
+            closed_clients.append(True)
+
+    def _blocking_detect(
+        image_path: Path,
+        *,
+        api_key: str = "",
+        model: str = "",
+        cancel_event: threading.Event | None = None,
+        on_client_created=None,
+    ) -> DetectionResult:
+        if on_client_created is not None:
+            on_client_created(_FakeClient())
+        started_event.set()
+        # Simulate a blocking HTTP call that ignores cancel_event until unblocked
+        unblock_event.wait(timeout=10.0)
+        return DetectionResult(reporting_mark="BNSF", equipment_number="1234", confidence="high")
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr("railarc_buddy.ui.workers.detect_reporting_marks", _blocking_detect)
+
+    win = MainWindow(initial_dir=photos_dir, config_path=tmp_path / "test.conf")
+    orig_finished = win._on_gemini_finished
+
+    def _spy_finished(*args, **kwargs) -> None:
+        nonlocal callback_called
+        callback_called = True
+        orig_finished(*args, **kwargs)
+
+    win._on_gemini_finished = _spy_finished  # type: ignore[method-assign]
+    win.show()
+    worker = None
+    try:
+        win.run_gemini_detection()
+
+        assert started_event.wait(timeout=5.0), "Worker did not start in time"
+        assert len(win._active_workers) == 1
+        worker = next(iter(win._active_workers))
+        assert worker.isRunning()
+
+        # Closing MainWindow while Gemini is blocked must return promptly without
+        # crashing or invoking QThread.terminate()
+        t0 = time.monotonic()
+        win.close()
+        elapsed = time.monotonic() - t0
+
+        assert elapsed < 1.5, f"closeEvent blocked too long: {elapsed:.2f}s"
+        assert len(win._active_workers) == 0
+        assert worker.is_cancelled()
+        assert closed_clients == [True]
+
+        # Destroying MainWindow while the daemon worker is still blocked must not abort
+        del win
+        gc.collect()
+        qapp.processEvents()
+
+        # Once the blocked call eventually returns, it exits cleanly without calling
+        # into the closed window and cleans up from _LIVE_WORKERS on the GUI thread
+        unblock_event.set()
+        deadline = time.monotonic() + 3.0
+        while (worker.isRunning() or worker in _LIVE_WORKERS) and time.monotonic() < deadline:
+            qapp.processEvents()
+            time.sleep(0.02)
+        qapp.processEvents()
+
+        assert not worker.isRunning()
+        assert worker not in _LIVE_WORKERS
+        assert not callback_called
+    finally:
+        unblock_event.set()
         clear_track_cache()
