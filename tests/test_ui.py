@@ -602,11 +602,14 @@ def test_auto_gemini_checkbox_detects_only_unrenamed_photos(
         _wait_for_workers(qapp, win)
         assert p_renamed not in called_paths
 
-        # Stepping forward to the already-renamed photo does NOT send it
+        # Stepping forward to the already-renamed photo does NOT send it and clears
+        # any stale "Gemini detected..." status bar message from the prior image
+        assert win.statusBar().currentMessage().startswith("Gemini detected ")
         win.go_next()
         _wait_for_workers(qapp, win)
         assert win.filename_label.text() == p_renamed.name
         assert p_renamed not in called_paths
+        assert win.statusBar().currentMessage() == ""
         assert win.mark_edit.text() == "UP"
         assert win.number_edit.text() == "1989"
 

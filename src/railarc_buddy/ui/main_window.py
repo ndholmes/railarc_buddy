@@ -1132,6 +1132,8 @@ class MainWindow(QMainWindow):
         self._updating_fields = True
         try:
             self.gemini_status_label.setText("")
+            if self.statusBar().currentMessage().startswith("Gemini detected "):
+                self.statusBar().clearMessage()
             self.detect_btn.setEnabled(True)
             self.detect_btn.setText("Detect with Gemini (Ctrl+D)")
 
