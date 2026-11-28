@@ -360,19 +360,28 @@ class MainWindow(QMainWindow):
         self.city_edit.returnPressed.connect(self._on_enter_pressed)
         loc_form.addRow("City:", self.city_edit)
 
+        region_row = QHBoxLayout()
+        region_row.setSpacing(8)
+
         self.state_edit = QLineEdit()
         self.state_edit.setPlaceholderText("e.g. NE, ON")
         self.state_edit.setClearButtonEnabled(True)
         self.state_edit.textChanged.connect(self._update_preview)
         self.state_edit.returnPressed.connect(self._on_enter_pressed)
-        loc_form.addRow("State / Prov:", self.state_edit)
 
+        country_label = QLabel("Country:")
         self.country_edit = QLineEdit()
-        self.country_edit.setPlaceholderText("ISO 3166 code, e.g. US, CA, GB, DE")
+        self.country_edit.setPlaceholderText("US, CA, GB")
+        self.country_edit.setToolTip("ISO 3166 2-letter country code (e.g. US, CA, GB, DE)")
         self.country_edit.setClearButtonEnabled(True)
+        self.country_edit.setMaximumWidth(100)
         self.country_edit.textChanged.connect(self._on_country_changed)
         self.country_edit.returnPressed.connect(self._on_enter_pressed)
-        loc_form.addRow("Country:", self.country_edit)
+
+        region_row.addWidget(self.state_edit, 1)
+        region_row.addWidget(country_label)
+        region_row.addWidget(self.country_edit)
+        loc_form.addRow("State / Prov:", region_row)
 
         gps_row = QHBoxLayout()
         self.gps_status_label = QLabel("No GPS in EXIF")
