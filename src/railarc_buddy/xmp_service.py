@@ -30,6 +30,19 @@ IMAGE_LICENSE_OPTIONS: tuple[tuple[str, str], ...] = (
     ("CC-BY-NC-ND-4.0", "Creative Commons BY-NC-ND (CC BY-NC-ND 4.0)"),
 )
 _LICENSE_LABEL_BY_CODE: dict[str, str] = dict(IMAGE_LICENSE_OPTIONS)
+_LICENSE_SHORT_LABELS: dict[str, str] = {
+    "All Rights Reserved": "All Rights Reserved",
+    "CC-BY-4.0": "CC BY 4.0",
+    "CC-BY-SA-4.0": "CC BY-SA 4.0",
+    "CC-BY-NC-SA-4.0": "CC BY-NC-SA 4.0",
+    "CC-BY-ND-4.0": "CC BY-ND 4.0",
+    "CC-BY-NC-ND-4.0": "CC BY-NC-ND 4.0",
+}
+
+
+def is_known_image_license(code: str) -> bool:
+    """Return True if `code` is one of the standard RailARC license options."""
+    return (code or "").strip() in _LICENSE_LABEL_BY_CODE
 
 
 def format_image_license_label(code: str) -> str:
@@ -38,6 +51,14 @@ def format_image_license_label(code: str) -> str:
     if not cleaned:
         return ""
     return _LICENSE_LABEL_BY_CODE.get(cleaned, cleaned)
+
+
+def format_image_license_short(code: str) -> str:
+    """Return a concise label for compact UI displays."""
+    cleaned = (code or "").strip()
+    if not cleaned:
+        return "None"
+    return _LICENSE_SHORT_LABELS.get(cleaned, cleaned)
 
 XMPMETA_NS = "adobe:ns:meta/"
 RDF_NS = "http://www.w3.org/1999/02/22-rdf-syntax-ns#"

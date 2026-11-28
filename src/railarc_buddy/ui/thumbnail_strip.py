@@ -10,6 +10,7 @@ from pathlib import Path
 
 from PySide6.QtCore import (
     QAbstractListModel,
+    QItemSelectionModel,
     QModelIndex,
     QObject,
     QRect,
@@ -44,6 +45,7 @@ from railarc_buddy.naming import parse_existing_filename
 _ROLE_PIXMAP = Qt.ItemDataRole.UserRole + 1
 _ROLE_RENAMED = Qt.ItemDataRole.UserRole + 2
 _ROLE_INDEX_TEXT = Qt.ItemDataRole.UserRole + 3
+_ROLE_ACTIVE = Qt.ItemDataRole.UserRole + 4
 
 
 class _ThumbnailSignals(QObject):
@@ -108,6 +110,7 @@ class _ThumbnailModel(QAbstractListModel):
         self._pending: set[Path] = set()
         self._generation = 0
         self._loading_enabled = False
+        self._active_row = -1
 
         self._pool = QThreadPool(self)
         self._pool.setMaxThreadCount(min(4, max(2, os.cpu_count() or 2)))
@@ -131,7 +134,24 @@ class _ThumbnailModel(QAbstractListModel):
         self._cache.clear()
         self._paths = list(paths)
         self._renamed = [parse_existing_filename(p) is not None for p in self._paths]
+        self._active_row = -1
         self.endResetModel()
+
+    def set_active_row(self, row: int) -> None:
+        if row == self._active_row:
+            return
+        old_row = self._active_row
+        self._active_row = row
+        if 0 <= old_row < len(self._paths):
+            old_idx = self.index(old_row, 0)
+            self.dataChanged.emit(old_idx, old_idx, [_ROLE_ACTIVE])
+        if 0 <= row < len(self._paths):
+            new_idx = self.index(row, 0)
+            self.dataChanged.emit(new_idx, new_idx, [_ROLE_ACTIVE])
+
+    @property
+    def active_row(self) -> int:
+        return self._active_row
 
     def update_item_path(self, row: int, new_path: Path) -> None:
         if not (0 <= row < len(self._paths)):
@@ -213,6 +233,8 @@ class _ThumbnailModel(QAbstractListModel):
             return self._renamed[row]
         if role == _ROLE_INDEX_TEXT:
             return str(row + 1)
+        if role == _ROLE_ACTIVE:
+            return row == self._active_row
         if role == Qt.ItemDataRole.DisplayRole:
             return path.name
         if role == Qt.ItemDataRole.ToolTipRole:
@@ -246,7 +268,7 @@ class _ThumbnailDelegate(QStyledItemDelegate):
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
 
         rect = option.rect.adjusted(3, 3, -3, -3)
-        selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        selected = bool(index.data(_ROLE_ACTIVE))
         hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
 
         # Card background & border
@@ -356,6 +378,7 @@ class ThumbnailStripWidget(QWidget):
         self._view.setMovement(QListView.Movement.Static)
         self._view.setResizeMode(QListView.ResizeMode.Adjust)
         self._view.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self._view.setDragEnabled(False)
         self._view.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self._view.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._view.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
@@ -363,6 +386,7 @@ class ThumbnailStripWidget(QWidget):
         self._view.setStyleSheet(
             "QListView { background: #111318; border: 1px solid #2b313c; border-radius: 5px; }"
         )
+        self._view.clicked.connect(self._on_item_clicked)
         self._view.selectionModel().currentChanged.connect(self._on_current_changed)
         layout.addWidget(self._view)
 
@@ -380,12 +404,37 @@ class ThumbnailStripWidget(QWidget):
         super().showEvent(event)
         self._model.set_loading_enabled(True)
         if 0 <= self._current_index < self._model.rowCount():
-            self.set_current_index(self._current_index)
+            self._sync_view_to_index(
+                self._current_index,
+                scroll_hint=QAbstractItemView.ScrollHint.PositionAtCenter,
+            )
         self._view.viewport().update()
 
     def hideEvent(self, event) -> None:  # noqa: N802
         self._model.set_loading_enabled(False)
         super().hideEvent(event)
+
+    def _sync_view_to_index(
+        self,
+        index: int,
+        *,
+        scroll_hint: QAbstractItemView.ScrollHint | None = None,
+    ) -> None:
+        if not (0 <= index < self._model.rowCount()):
+            return
+        self._syncing_selection = True
+        try:
+            self._model.set_active_row(index)
+            idx = self._model.index(index, 0)
+            self._view.selectionModel().setCurrentIndex(
+                idx,
+                QItemSelectionModel.SelectionFlag.ClearAndSelect
+                | QItemSelectionModel.SelectionFlag.Current,
+            )
+            if scroll_hint is not None and self.isVisible():
+                self._view.scrollTo(idx, scroll_hint)
+        finally:
+            self._syncing_selection = False
 
     def set_images(self, paths: list[Path], current_index: int = -1) -> None:
         self._syncing_selection = True
@@ -393,36 +442,50 @@ class ThumbnailStripWidget(QWidget):
             self._model.set_loading_enabled(self.isVisible())
             self._model.set_images(paths)
             self._current_index = current_index
-            if 0 <= current_index < len(paths):
-                idx = self._model.index(current_index, 0)
-                self._view.setCurrentIndex(idx)
-                self._view.scrollTo(idx, QAbstractItemView.ScrollHint.PositionAtCenter)
         finally:
             self._syncing_selection = False
 
+        if 0 <= current_index < len(paths):
+            self._sync_view_to_index(
+                current_index,
+                scroll_hint=QAbstractItemView.ScrollHint.PositionAtCenter,
+            )
+
     def set_current_index(self, index: int) -> None:
-        self._current_index = index
         if not (0 <= index < self._model.rowCount()):
+            self._current_index = -1
+            self._model.set_active_row(-1)
             return
-        self._syncing_selection = True
-        try:
-            idx = self._model.index(index, 0)
-            self._view.setCurrentIndex(idx)
-            if self.isVisible():
-                self._view.scrollTo(idx, QAbstractItemView.ScrollHint.PositionAtCenter)
-        finally:
-            self._syncing_selection = False
+        changed = index != self._current_index
+        self._current_index = index
+        # Do not scroll if this index is already active (e.g. callback from clicking the strip)
+        self._sync_view_to_index(
+            index,
+            scroll_hint=(
+                QAbstractItemView.ScrollHint.EnsureVisible if changed else None
+            ),
+        )
 
     def update_item_path(self, index: int, new_path: Path) -> None:
         self._model.update_item_path(index, new_path)
 
+    def _select_row_from_user(self, row: int) -> None:
+        if not (0 <= row < self._model.rowCount()):
+            return
+        if row != self._current_index:
+            self._current_index = row
+            self._model.set_active_row(row)
+            self.image_selected.emit(row)
+
+    def _on_item_clicked(self, index: QModelIndex) -> None:
+        if self._syncing_selection or not index.isValid():
+            return
+        self._select_row_from_user(index.row())
+
     def _on_current_changed(self, current: QModelIndex, _previous: QModelIndex) -> None:
         if self._syncing_selection or not current.isValid():
             return
-        row = current.row()
-        if row != self._current_index:
-            self._current_index = row
-            self.image_selected.emit(row)
+        self._select_row_from_user(current.row())
 
     def shutdown(self) -> None:
         self._model.shutdown()

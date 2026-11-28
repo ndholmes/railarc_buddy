@@ -635,9 +635,11 @@ def test_main_window_embeds_reads_updates_and_undoes_railarc_xmp(qapp, tmp_path:
 
     win = MainWindow(initial_dir=photos_dir, config_path=conf_file)
     try:
-        # Notes section starts collapsed when photo has no notes
+        # Notes section starts collapsed when photo has no notes; license shows Not Specified + default
         assert not win.notes_toggle_btn.isChecked()
         assert not win.notes_edit.isVisibleTo(win)
+        assert win.license_combo.currentData() == "CC-BY-ND-4.0"
+        assert "Not Specified" in win.license_combo.currentText()
 
         win.mark_edit.setText("DRGW")
         win.number_edit.setText("5371")
@@ -677,17 +679,20 @@ def test_main_window_embeds_reads_updates_and_undoes_railarc_xmp(qapp, tmp_path:
         ]
         assert xmp1.notes == "Fresh out of Burnham Shops"
 
-        # Navigating back reloads Other Cars and Notes from embedded XMP and expands Notes
+        # Navigating back reloads Other Cars, Notes, and License from embedded XMP and expands Notes
         win.go_previous()
         assert win.other_cars_edit.text() == "SP 8241, TTX 154209"
         assert win.notes_toggle_btn.isChecked()
         assert win.notes_edit.isVisibleTo(win)
         assert win.notes_edit.toPlainText() == "Fresh out of Burnham Shops"
+        assert win.license_combo.currentData() == "CC-BY-ND-4.0"
+        assert "Not Specified" not in win.license_combo.currentText()
         assert not win.rename_btn.isEnabled()
 
-        # Editing Other Cars and Notes on an already-named file enables "Update XMP"
+        # Editing Other Equipment, Notes, and per-photo License enables "Update XMP"
         win.other_cars_edit.setText("SP 8241")
         win.notes_edit.setPlainText("Updated yard note")
+        win.license_combo.setCurrentIndex(win.license_combo.findData("CC-BY-4.0"))
         assert win.rename_btn.text() == "Update XMP"
         assert win.rename_btn.isEnabled()
         win.auto_advance_check.setChecked(False)
@@ -697,11 +702,13 @@ def test_main_window_embeds_reads_updates_and_undoes_railarc_xmp(qapp, tmp_path:
         assert xmp_updated is not None
         assert xmp_updated.other_equipment == [EquipmentEntry("SP", "8241")]
         assert xmp_updated.notes == "Updated yard note"
+        assert xmp_updated.license == "CC-BY-4.0"
 
-        # Undo XMP update restores previous XMP; second undo restores original unrenamed file
+        # Undo XMP update restores previous XMP (including previous license); second undo restores original file
         win.undo_last_rename()
         assert win.other_cars_edit.text() == "SP 8241, TTX 154209"
         assert win.notes_edit.toPlainText() == "Fresh out of Burnham Shops"
+        assert win.license_combo.currentData() == "CC-BY-ND-4.0"
         win.undo_last_rename()
         assert p1.exists()
         assert not renamed1.exists()
@@ -766,14 +773,13 @@ def test_xmp_inspector_dialog_and_menu_shortcut(qapp, tmp_path: Path) -> None:
 
 
 def test_thumbnail_strip_toggle_persistence_selection_and_render(qapp, tmp_path: Path) -> None:
+    from PySide6.QtCore import QEvent, QPointF
+    from PySide6.QtGui import QMouseEvent
+
     photos_dir = tmp_path / "photos"
     photos_dir.mkdir()
-    p1 = photos_dir / "IMG_001.jpg"
-    p2 = photos_dir / "IMG_002.jpg"
-    p3 = photos_dir / "IMG_003.jpg"
-    _make_sample_jpeg(p1, "2021:10:07 09:00:00")
-    _make_sample_jpeg(p2, "2021:10:07 09:05:00")
-    _make_sample_jpeg(p3, "2021:10:07 09:10:00")
+    for i in range(1, 13):
+        _make_sample_jpeg(photos_dir / f"IMG_{i:03d}.jpg", f"2021:10:07 09:{i:02d}:00")
 
     conf_file = tmp_path / "railarc-buddy.conf"
     win = MainWindow(initial_dir=photos_dir, config_path=conf_file)
@@ -782,7 +788,7 @@ def test_thumbnail_strip_toggle_persistence_selection_and_render(qapp, tmp_path:
         assert win._toggle_thumbnails_action.shortcut().toString() == "Ctrl+T"
         assert not win._toggle_thumbnails_action.isChecked()
         assert not win.thumbnail_strip.isVisibleTo(win)
-        assert win.thumbnail_strip.model.rowCount() == 3
+        assert win.thumbnail_strip.model.rowCount() == 12
 
         # Turning on via menu action shows the strip and allows thumbnail scrubbing
         win._toggle_thumbnails_action.setChecked(True)
@@ -797,22 +803,48 @@ def test_thumbnail_strip_toggle_persistence_selection_and_render(qapp, tmp_path:
         qapp.processEvents()
         win.thumbnail_strip.render(pixmap)
 
-        # Selecting thumbnail index 2 switches MainWindow to IMG_003.jpg
-        idx2 = win.thumbnail_strip.model.index(2, 0)
-        win.thumbnail_strip.view.setCurrentIndex(idx2)
-        assert win.filename_label.text() == "IMG_003.jpg"
-        assert win.counter_label.text() == "3 / 3"
+        # Simulate a real mouse click on thumbnail index 3 (IMG_004.jpg) and verify
+        # scrolling does NOT shift highlight onto a different item
+        idx3 = win.thumbnail_strip.model.index(3, 0)
+        rect3 = win.thumbnail_strip.view.visualRect(idx3)
+        click_pt = QPointF(rect3.center())
+        scroll_before = win.thumbnail_strip.view.horizontalScrollBar().value()
+        press = QMouseEvent(
+            QEvent.Type.MouseButtonPress,
+            click_pt,
+            click_pt,
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.LeftButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        release = QMouseEvent(
+            QEvent.Type.MouseButtonRelease,
+            click_pt,
+            click_pt,
+            Qt.MouseButton.LeftButton,
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        QApplication.sendEvent(win.thumbnail_strip.view.viewport(), press)
+        QApplication.sendEvent(win.thumbnail_strip.view.viewport(), release)
+        qapp.processEvents()
 
-        # Renaming IMG_003 updates the thumbnail model's renamed badge in place
+        assert win.filename_label.text() == "IMG_004.jpg"
+        assert win.counter_label.text() == "4 / 12"
+        assert win.thumbnail_strip.model.active_row == 3
+        assert win.thumbnail_strip.view.currentIndex().row() == 3
+        assert win.thumbnail_strip.view.horizontalScrollBar().value() == scroll_before
+
+        # Renaming IMG_004 updates the thumbnail model's renamed badge in place
         win.mark_edit.setText("UP")
         win.number_edit.setText("844")
         win.auto_advance_check.setChecked(False)
         win.rename_current_image()
-        assert win.thumbnail_strip.model.is_renamed_at(2)
+        assert win.thumbnail_strip.model.is_renamed_at(3)
 
         # Undo flips renamed badge back off
         win.undo_last_rename()
-        assert not win.thumbnail_strip.model.is_renamed_at(2)
+        assert not win.thumbnail_strip.model.is_renamed_at(3)
     finally:
         win.close()
 
@@ -823,4 +855,77 @@ def test_thumbnail_strip_toggle_persistence_selection_and_render(qapp, tmp_path:
         assert win2.thumbnail_strip.isVisibleTo(win2)
     finally:
         win2.close()
+        clear_track_cache()
+
+
+def test_license_dropdown_notes_missing_and_unrecognized_xmp_licenses(qapp, tmp_path: Path) -> None:
+    from datetime import date
+    from railarc_buddy.models import PhotoMetadata
+
+    photos_dir = tmp_path / "photos"
+    photos_dir.mkdir()
+
+    # 1. Already-renamed photo with RailARC XMP that has NO license specified
+    p_no_lic = photos_dir / "BNSF-1001-Omaha_NE-[7-Oct-2021]-000.jpg"
+    _make_sample_jpeg(p_no_lic, "2021:10:07 09:00:00")
+    write_railarc_xmp(
+        p_no_lic,
+        PhotoMetadata(
+            reporting_mark="BNSF",
+            equipment_number="1001",
+            city="Omaha",
+            state="NE",
+            country="US",
+            photo_date=date(2021, 10, 7),
+            license="",
+        ),
+    )
+
+    # 2. Already-renamed photo with an unrecognized custom license in XMP
+    p_custom = photos_dir / "BNSF-1002-Omaha_NE-[7-Oct-2021]-000.jpg"
+    _make_sample_jpeg(p_custom, "2021:10:07 09:05:00")
+    write_railarc_xmp(
+        p_custom,
+        PhotoMetadata(
+            reporting_mark="BNSF",
+            equipment_number="1002",
+            city="Omaha",
+            state="NE",
+            country="US",
+            photo_date=date(2021, 10, 7),
+            license="Public Domain Custom",
+        ),
+    )
+
+    # 3. Unrenamed photo with no XMP yet
+    p_fresh = photos_dir / "IMG_003.jpg"
+    _make_sample_jpeg(p_fresh, "2021:10:07 09:10:00")
+
+    conf_file = tmp_path / "railarc-buddy.conf"
+    settings = open_settings(conf_file)
+    settings.setValue("xmp/image_license", "CC-BY-SA-4.0")
+    settings.sync()
+
+    win = MainWindow(initial_dir=photos_dir, config_path=conf_file)
+    try:
+        # Starts on first unrenamed photo (IMG_003.jpg) -> notes Not Specified + shows Settings default
+        assert win.filename_label.text() == "IMG_003.jpg"
+        assert "Not Specified" in win.license_combo.currentText()
+        assert "CC BY-SA 4.0" in win.license_combo.currentText()
+        assert win.license_combo.currentData() == "CC-BY-SA-4.0"
+
+        # Step back to p_custom -> shows Unrecognized in XMP: Public Domain Custom
+        win.go_previous()
+        assert win.filename_label.text() == p_custom.name
+        assert win.license_combo.currentText() == "Unrecognized in XMP: Public Domain Custom"
+        assert win.license_combo.currentData() == "Public Domain Custom"
+
+        # Step back to p_no_lic -> shows Not Specified and clears custom item
+        win.go_previous()
+        assert win.filename_label.text() == p_no_lic.name
+        assert win.license_combo.currentText() == "Not Specified"
+        assert win.license_combo.currentData() == ""
+        assert win.license_combo.findData("Public Domain Custom") == -1
+    finally:
+        win.close()
         clear_track_cache()

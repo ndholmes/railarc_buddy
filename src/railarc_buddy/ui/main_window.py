@@ -70,6 +70,9 @@ from railarc_buddy.ui.workers import CsvGeocodeWorker, GeminiWorker, GeocodeWork
 from railarc_buddy.ui.xmp_dialog import XmpInspectorDialog
 from railarc_buddy.xmp_service import (
     DEFAULT_IMAGE_LICENSE,
+    IMAGE_LICENSE_OPTIONS,
+    format_image_license_short,
+    is_known_image_license,
     read_railarc_xmp,
     restore_xmp_segment,
     write_railarc_xmp,
@@ -496,6 +499,20 @@ class MainWindow(QMainWindow):
 
         right_layout.addWidget(date_group)
 
+        # --- License (per-photo XMP, defaults from Settings) ---
+        license_row = QHBoxLayout()
+        license_row.setSpacing(8)
+        license_label = QLabel("License:")
+        self.license_combo = QComboBox()
+        self._rebuild_license_combo(xmp_license="", use_default_placeholder=True)
+        self.license_combo.setToolTip(
+            "Image license written into RailARC XMP (default set in File → Settings)."
+        )
+        self.license_combo.currentIndexChanged.connect(self._update_preview)
+        license_row.addWidget(license_label)
+        license_row.addWidget(self.license_combo, 1)
+        right_layout.addLayout(license_row)
+
         # --- Notes (XMP, collapsible) ---
         notes_container = QWidget()
         notes_outer = QVBoxLayout(notes_container)
@@ -696,6 +713,7 @@ class MainWindow(QMainWindow):
             self._xmp_enabled = bool(vals["xmp_enabled"])
             self._contributor_name = str(vals["contributor_name"])
             self._contributor_user_id = str(vals["contributor_user_id"])
+            prev_license = self._image_license
             self._image_license = str(vals["image_license"])
             self._loupe_diameter = int(vals["loupe_diameter"])
             self._auto_advance = bool(vals["auto_advance"])
@@ -716,6 +734,17 @@ class MainWindow(QMainWindow):
 
             self.viewer.set_loupe_diameter(self._loupe_diameter)
             self.auto_advance_check.setChecked(self._auto_advance)
+            if self._image_license != prev_license and not (
+                self._current_xmp and self._current_xmp.license
+            ):
+                current_path = self.current_image_path()
+                is_untagged_new = (
+                    current_path is not None
+                    and self._current_xmp is None
+                    and parse_existing_filename(current_path) is None
+                )
+                if is_untagged_new:
+                    self._rebuild_license_combo(xmp_license="", use_default_placeholder=True)
 
             new_gps_cfg = (
                 self._gps_csv_enabled,
@@ -1039,6 +1068,24 @@ class MainWindow(QMainWindow):
                 self.notes_edit.clear()
                 self._set_notes_expanded(False)
             self._refresh_notes_toggle_label()
+
+            if xmp_meta and xmp_meta.license:
+                self._rebuild_license_combo(
+                    xmp_license=xmp_meta.license,
+                    use_default_placeholder=False,
+                )
+            elif xmp_meta is not None or parsed_existing is not None:
+                # Already has XMP or renamed filename, but no license was recorded in XMP
+                self._rebuild_license_combo(
+                    xmp_license="",
+                    use_default_placeholder=False,
+                )
+            else:
+                # Fresh unrenamed photo with no XMP yet: show not-in-XMP note + Settings default
+                self._rebuild_license_combo(
+                    xmp_license="",
+                    use_default_placeholder=True,
+                )
 
             # Location initialization
             if location_locked:
@@ -1633,6 +1680,55 @@ class MainWindow(QMainWindow):
         self._refresh_notes_toggle_label()
         self._update_preview()
 
+    def _rebuild_license_combo(
+        self,
+        *,
+        xmp_license: str,
+        use_default_placeholder: bool,
+    ) -> None:
+        """Populate the per-photo license dropdown reflecting actual XMP state.
+
+        - Recognized XMP license -> selects the matching standard license.
+        - Unrecognized XMP license -> adds & selects a temporary 'Unrecognized in XMP: ...' entry.
+        - Missing XMP license on an already-tagged/renamed photo -> selects 'Not Specified'.
+        - Fresh unrenamed photo with no XMP -> selects 'Not Specified — default: <Settings default>'
+          so the user can see nothing is in XMP yet while still applying their default on Rename.
+        """
+        raw = (xmp_license or "").strip()
+        self.license_combo.blockSignals(True)
+        try:
+            self.license_combo.clear()
+            self.license_combo.addItem("Not Specified", "")
+
+            default_idx = -1
+            if use_default_placeholder and self._image_license:
+                short = format_image_license_short(self._image_license)
+                self.license_combo.addItem(
+                    f"Not Specified — default: {short}",
+                    self._image_license,
+                )
+                default_idx = self.license_combo.count() - 1
+
+            for code, label in IMAGE_LICENSE_OPTIONS:
+                self.license_combo.addItem(label, code)
+
+            if raw:
+                if is_known_image_license(raw):
+                    # Select the canonical standard option (skip any default placeholder)
+                    for i in range(self.license_combo.count()):
+                        if i != default_idx and self.license_combo.itemData(i) == raw:
+                            self.license_combo.setCurrentIndex(i)
+                            break
+                else:
+                    self.license_combo.addItem(f"Unrecognized in XMP: {raw}", raw)
+                    self.license_combo.setCurrentIndex(self.license_combo.count() - 1)
+            elif default_idx >= 0:
+                self.license_combo.setCurrentIndex(default_idx)
+            else:
+                self.license_combo.setCurrentIndex(0)
+        finally:
+            self.license_combo.blockSignals(False)
+
     def _on_auto_gemini_toggled(self, checked: bool) -> None:
         if not checked:
             return
@@ -1820,7 +1916,7 @@ class MainWindow(QMainWindow):
             notes=self.notes_edit.toPlainText().strip(),
             contributor_name=self._contributor_name,
             contributor_user_id=self._contributor_user_id,
-            license=self._image_license,
+            license=str(self.license_combo.currentData() or ""),
         )
 
     def _update_preview(self) -> None:
@@ -1982,6 +2078,11 @@ class MainWindow(QMainWindow):
                 original_xmp_payload = write_railarc_xmp(target, meta)
                 xmp_modified = True
                 self._current_xmp = meta
+                # Refresh license combo so 'Not in XMP — default: ...' becomes the saved license
+                self._rebuild_license_combo(
+                    xmp_license=meta.license,
+                    use_default_placeholder=False,
+                )
             except Exception as exc:
                 QMessageBox.warning(
                     self,
