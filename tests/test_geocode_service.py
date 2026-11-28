@@ -76,7 +76,7 @@ def test_gemini_missing_key_raises_config_error(tmp_path, monkeypatch) -> None:
 
 def test_gemini_model_defaults_and_legacy_upgrade() -> None:
     assert DEFAULT_GEMINI_MODEL == "gemini-3.8-flash"
-    assert AVAILABLE_GEMINI_MODELS[0] == "gemini-3.8-flash"
+    assert AVAILABLE_GEMINI_MODELS == ("gemini-3.8-flash", "gemini-4-hydrogen")
     assert normalize_model_name("") == "gemini-3.8-flash"
     assert normalize_model_name("gemini-2.5-flash") == "gemini-3.8-flash"
     assert normalize_model_name("gemini-2.0-flash") == "gemini-3.8-flash"
@@ -142,3 +142,174 @@ def test_gemini_timing_formatting_and_report() -> None:
     assert "api=7.42s" in report
     assert "think=840" in report
     assert "Think:  avg=840 tok" in report
+
+
+def test_gemini_thinking_level_config_and_schema(tmp_path, monkeypatch) -> None:
+    from types import SimpleNamespace
+    from PIL import Image
+    from google import genai
+    from google.genai import types
+    from railarc_buddy.gemini_service import (
+        DEFAULT_GEMINI_THINKING_LEVEL,
+        normalize_thinking_level,
+    )
+
+    assert DEFAULT_GEMINI_THINKING_LEVEL == "low"
+    assert normalize_thinking_level("") == "low"
+    assert normalize_thinking_level("LOW") == "low"
+    assert normalize_thinking_level("MEDIUM") == "medium"
+    assert normalize_thinking_level("minimal") == "low"
+    assert normalize_thinking_level("default") == "default"
+    assert normalize_thinking_level("bogus") == "low"
+
+    img = tmp_path / "loco.jpg"
+    Image.new("RGB", (640, 480), color=(100, 120, 140)).save(img, format="JPEG")
+
+    captured_configs: list[types.GenerateContentConfig] = []
+
+    class _FakeModels:
+        def generate_content(self, *, model, contents, config):
+            captured_configs.append(config)
+            return SimpleNamespace(
+                text='{"reporting_mark":"BNSF","equipment_number":"7777","other_equipment":[],"confidence":"high","notes":"clear"}',
+                usage_metadata=SimpleNamespace(
+                    prompt_token_count=900,
+                    thoughts_token_count=16,
+                    candidates_token_count=32,
+                    total_token_count=948,
+                    traffic_type="ON_DEMAND",
+                ),
+            )
+
+    class _FakeClient:
+        def __init__(self, **kwargs) -> None:
+            self.models = _FakeModels()
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(genai, "Client", _FakeClient)
+
+    res_low = detect_reporting_marks(img, api_key="k", thinking_level="low")
+    assert res_low.reporting_mark == "BNSF"
+    assert res_low.equipment_number == "7777"
+    assert res_low.timing is not None
+    assert res_low.timing.thinking_level == "low"
+    assert res_low.timing.thoughts_tokens == 16
+    cfg_low = captured_configs[-1]
+    assert cfg_low.system_instruction
+    assert cfg_low.response_json_schema is not None
+    assert cfg_low.thinking_config is not None
+    assert cfg_low.thinking_config.thinking_level == types.ThinkingLevel.LOW
+
+    res_def = detect_reporting_marks(img, api_key="k", thinking_level="default")
+    assert res_def.timing is not None
+    assert res_def.timing.thinking_level == "default"
+    cfg_def = captured_configs[-1]
+    assert cfg_def.thinking_config is None
+
+
+def test_gemini_persistent_client_reused_and_reset(tmp_path, monkeypatch) -> None:
+    from types import SimpleNamespace
+    from PIL import Image
+    from google import genai
+    from railarc_buddy.gemini_service import close_shared_client
+
+    img = tmp_path / "loco.jpg"
+    Image.new("RGB", (320, 240), color=(80, 90, 100)).save(img, format="JPEG")
+
+    created: list[object] = []
+    closed: list[object] = []
+
+    class _FakeModels:
+        def generate_content(self, *, model, contents, config):
+            return SimpleNamespace(
+                text='{"reporting_mark":"UP","equipment_number":"844","other_equipment":[],"confidence":"high","notes":""}',
+                usage_metadata=None,
+            )
+
+    class _FakeClient:
+        def __init__(self, **kwargs) -> None:
+            self.kwargs = kwargs
+            self.models = _FakeModels()
+            created.append(self)
+
+        def close(self) -> None:
+            closed.append(self)
+
+    monkeypatch.setattr(genai, "Client", _FakeClient)
+    close_shared_client()
+    try:
+        # First call creates a client; second call with same key reuses it without closing
+        r1 = detect_reporting_marks(img, api_key="key-1")
+        r2 = detect_reporting_marks(img, api_key="key-1")
+        assert len(created) == 1
+        assert closed == []
+        assert r1.timing is not None and r1.timing.client_reused is False
+        assert r2.timing is not None and r2.timing.client_reused is True
+
+        # Switching API key replaces and closes the old client
+        r3 = detect_reporting_marks(img, api_key="key-2")
+        assert len(created) == 2
+        assert closed == [created[0]]
+        assert r3.timing is not None and r3.timing.client_reused is False
+
+        # Explicit shutdown closes the active client and next call creates a new one
+        close_shared_client()
+        assert closed == [created[0], created[1]]
+        r4 = detect_reporting_marks(img, api_key="key-2")
+        assert len(created) == 3
+        assert r4.timing is not None and r4.timing.client_reused is False
+    finally:
+        close_shared_client()
+
+
+def test_gemini_configurable_max_image_dimension(tmp_path, monkeypatch) -> None:
+    from types import SimpleNamespace
+    from PIL import Image
+    from google import genai
+    from railarc_buddy.gemini_service import (
+        DEFAULT_GEMINI_MAX_IMAGE_DIM,
+        close_shared_client,
+        normalize_max_image_dimension,
+    )
+
+    assert DEFAULT_GEMINI_MAX_IMAGE_DIM == 2048
+    assert normalize_max_image_dimension(None) == 2048
+    assert normalize_max_image_dimension(512) == 1024
+    assert normalize_max_image_dimension(1024) == 1024
+    assert normalize_max_image_dimension(1536) == 1536
+    assert normalize_max_image_dimension(4096) == 2048
+
+    img = tmp_path / "big.jpg"
+    Image.new("RGB", (3000, 2000), color=(90, 110, 130)).save(img, format="JPEG")
+
+    class _FakeModels:
+        def generate_content(self, *, model, contents, config):
+            return SimpleNamespace(
+                text='{"reporting_mark":"BNSF","equipment_number":"1234","other_equipment":[],"confidence":"high","notes":""}',
+                usage_metadata=None,
+            )
+
+    class _FakeClient:
+        def __init__(self, **kwargs) -> None:
+            self.models = _FakeModels()
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(genai, "Client", _FakeClient)
+    close_shared_client()
+    try:
+        r_default = detect_reporting_marks(img, api_key="k")
+        assert r_default.timing is not None
+        assert r_default.timing.orig_width == 3000
+        assert r_default.timing.upload_width == 2048
+
+        r_small = detect_reporting_marks(img, api_key="k", max_image_dimension=1024)
+        assert r_small.timing is not None
+        assert r_small.timing.orig_width == 3000
+        assert r_small.timing.upload_width == 1024
+        assert r_small.timing.upload_height == 683
+    finally:
+        close_shared_client()

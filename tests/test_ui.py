@@ -1097,3 +1097,68 @@ def test_gemini_timing_log_display_and_dialog(
     finally:
         win.close()
         clear_track_cache()
+
+
+def test_settings_and_main_window_gemini_thinking_level(
+    qapp,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dlg = SettingsDialog(
+        api_key="",
+        gemini_model="gemini-3.8-flash",
+        gemini_thinking_level="medium",
+        gemini_max_image_dimension=1024,
+        loupe_diameter=270,
+        auto_advance=True,
+    )
+    try:
+        assert dlg.thinking_level_combo.findData("minimal") == -1
+        assert dlg.thinking_level_combo.currentData() == "medium"
+        assert dlg.values()["gemini_thinking_level"] == "medium"
+        assert dlg.gemini_max_dim_spin.minimum() == 1024
+        assert dlg.gemini_max_dim_spin.maximum() == 2048
+        assert dlg.values()["gemini_max_image_dimension"] == 1024
+        dlg.thinking_level_combo.setCurrentIndex(dlg.thinking_level_combo.findData("high"))
+        dlg.gemini_max_dim_spin.setValue(1536)
+        assert dlg.values()["gemini_thinking_level"] == "high"
+        assert dlg.values()["gemini_max_image_dimension"] == 1536
+    finally:
+        dlg.close()
+
+    photos_dir = tmp_path / "photos"
+    photos_dir.mkdir()
+    _make_sample_jpeg(photos_dir / "IMG_001.jpg", "2021:10:07 09:00:00")
+
+    conf_file = tmp_path / "railarc-buddy.conf"
+    settings = open_settings(conf_file)
+    settings.setValue("gemini/thinking_level", "medium")
+    settings.setValue("gemini/max_image_dimension", 1024)
+    settings.sync()
+
+    seen_calls: list[tuple[str, int]] = []
+
+    def _fake_detect(
+        image_path: Path,
+        *,
+        api_key: str = "",
+        model: str = "",
+        thinking_level: str = "",
+        max_image_dimension: int = 0,
+    ) -> DetectionResult:
+        seen_calls.append((thinking_level, max_image_dimension))
+        return DetectionResult(reporting_mark="BNSF", equipment_number="1234", confidence="high")
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr("railarc_buddy.ui.workers.detect_reporting_marks", _fake_detect)
+
+    win = MainWindow(initial_dir=photos_dir, config_path=conf_file)
+    try:
+        assert win._gemini_thinking_level == "medium"
+        assert win._gemini_max_image_dim == 1024
+        win.run_gemini_detection()
+        _wait_for_workers(qapp, win)
+        assert seen_calls == [("medium", 1024)]
+    finally:
+        win.close()
+        clear_track_cache()

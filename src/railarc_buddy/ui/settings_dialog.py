@@ -28,8 +28,15 @@ from PySide6.QtWidgets import (
 
 from railarc_buddy.gemini_service import (
     AVAILABLE_GEMINI_MODELS,
+    DEFAULT_GEMINI_MAX_IMAGE_DIM,
     DEFAULT_GEMINI_MODEL,
+    DEFAULT_GEMINI_THINKING_LEVEL,
+    GEMINI_THINKING_LEVEL_OPTIONS,
+    MAX_GEMINI_MAX_IMAGE_DIM,
+    MIN_GEMINI_MAX_IMAGE_DIM,
+    normalize_max_image_dimension,
     normalize_model_name,
+    normalize_thinking_level,
 )
 from railarc_buddy.gps_track_service import (
     AVAILABLE_CAMERA_TIMEZONES,
@@ -51,6 +58,8 @@ class SettingsDialog(QDialog):
         *,
         api_key: str,
         gemini_model: str,
+        gemini_thinking_level: str = DEFAULT_GEMINI_THINKING_LEVEL,
+        gemini_max_image_dimension: int = DEFAULT_GEMINI_MAX_IMAGE_DIM,
         loupe_diameter: int,
         auto_advance: bool,
         gps_csv_enabled: bool = False,
@@ -105,6 +114,31 @@ class SettingsDialog(QDialog):
         self.model_combo.addItems(models)
         self.model_combo.setCurrentText(resolved_model)
         gemini_form.addRow("Model:", self.model_combo)
+
+        self.thinking_level_combo = QComboBox()
+        for code, label in GEMINI_THINKING_LEVEL_OPTIONS:
+            self.thinking_level_combo.addItem(label, code)
+        resolved_thinking = normalize_thinking_level(gemini_thinking_level)
+        think_idx = self.thinking_level_combo.findData(resolved_thinking)
+        self.thinking_level_combo.setCurrentIndex(think_idx if think_idx >= 0 else 0)
+        self.thinking_level_combo.setToolTip(
+            "Controls how much hidden reasoning Gemini performs before answering. "
+            "Lower levels respond much faster for clear reporting marks."
+        )
+        gemini_form.addRow("Thinking Level:", self.thinking_level_combo)
+
+        self.gemini_max_dim_spin = QSpinBox()
+        self.gemini_max_dim_spin.setRange(MIN_GEMINI_MAX_IMAGE_DIM, MAX_GEMINI_MAX_IMAGE_DIM)
+        self.gemini_max_dim_spin.setSingleStep(256)
+        self.gemini_max_dim_spin.setSuffix(" px")
+        self.gemini_max_dim_spin.setValue(
+            normalize_max_image_dimension(gemini_max_image_dimension)
+        )
+        self.gemini_max_dim_spin.setToolTip(
+            "Maximum longest-edge resolution (1024–2048 px) of the JPEG sent to Gemini. "
+            "Smaller sizes reduce upload payload and vision processing time."
+        )
+        gemini_form.addRow("Max Upload Size:", self.gemini_max_dim_spin)
 
         root.addWidget(gemini_group)
 
@@ -267,6 +301,10 @@ class SettingsDialog(QDialog):
         return {
             "api_key": self.api_key_edit.text().strip(),
             "gemini_model": self.model_combo.currentText().strip() or DEFAULT_GEMINI_MODEL,
+            "gemini_thinking_level": str(
+                self.thinking_level_combo.currentData() or DEFAULT_GEMINI_THINKING_LEVEL
+            ),
+            "gemini_max_image_dimension": self.gemini_max_dim_spin.value(),
             "gps_csv_enabled": self.gps_csv_enabled_check.isChecked(),
             "gps_csv_path": self.gps_csv_path_edit.text().strip(),
             "gps_csv_camera_tz": self.gps_csv_tz_combo.currentText().strip() or DEFAULT_CAMERA_TZ,

@@ -11,7 +11,13 @@ from pathlib import Path
 
 from PySide6.QtCore import QCoreApplication, QObject, Qt, Signal
 
-from railarc_buddy.gemini_service import GeminiCancelledError, detect_reporting_marks
+from railarc_buddy.gemini_service import (
+    DEFAULT_GEMINI_MAX_IMAGE_DIM,
+    DEFAULT_GEMINI_THINKING_LEVEL,
+    GeminiCancelledError,
+    close_shared_client,
+    detect_reporting_marks,
+)
 from railarc_buddy.geocode_service import reverse_geocode
 from railarc_buddy.gps_track_service import (
     DEFAULT_CAMERA_TZ,
@@ -206,6 +212,9 @@ class GeminiWorker(_BackgroundWorker):
         image_path: Path,
         api_key: str,
         model: str,
+        *,
+        thinking_level: str = DEFAULT_GEMINI_THINKING_LEVEL,
+        max_image_dimension: int = DEFAULT_GEMINI_MAX_IMAGE_DIM,
         parent=None,
     ) -> None:
         super().__init__(name=f"GeminiWorker-{request_id}", parent=parent)
@@ -213,6 +222,8 @@ class GeminiWorker(_BackgroundWorker):
         self.image_path = image_path
         self.api_key = api_key
         self.model = model
+        self.thinking_level = thinking_level
+        self.max_image_dimension = max_image_dimension
         self._client_lock = threading.Lock()
         self._client: object | None = None
 
@@ -228,12 +239,7 @@ class GeminiWorker(_BackgroundWorker):
 
     @staticmethod
     def _close_client(client: object) -> None:
-        close_fn = getattr(client, "close", None)
-        if callable(close_fn):
-            try:
-                close_fn()
-            except Exception:
-                pass
+        close_shared_client(client)
 
     def request_cancel(self) -> None:
         super().request_cancel()
@@ -256,6 +262,10 @@ class GeminiWorker(_BackgroundWorker):
                 accepts_var_kw = any(
                     p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
                 )
+                if accepts_var_kw or "thinking_level" in params:
+                    kwargs["thinking_level"] = self.thinking_level
+                if accepts_var_kw or "max_image_dimension" in params:
+                    kwargs["max_image_dimension"] = self.max_image_dimension
                 if accepts_var_kw or "cancel_event" in params:
                     kwargs["cancel_event"] = self._cancel_event
                 if accepts_var_kw or "on_client_created" in params:

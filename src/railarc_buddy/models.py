@@ -77,9 +77,11 @@ class GeminiTiming:
     """Lightweight phase-by-phase timing and token diagnostics for a Gemini call."""
 
     model: str = ""
+    thinking_level: str = ""
     import_ms: float = 0.0
     prep_ms: float = 0.0
     client_ms: float = 0.0
+    client_reused: bool = False
     api_ms: float = 0.0
     parse_ms: float = 0.0
     total_ms: float = 0.0

@@ -17,7 +17,11 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from railarc_buddy.gemini_service import DEFAULT_GEMINI_MODEL, format_timing_report
+from railarc_buddy.gemini_service import (
+    DEFAULT_GEMINI_MODEL,
+    DEFAULT_GEMINI_THINKING_LEVEL,
+    format_timing_report,
+)
 from railarc_buddy.models import GeminiTimingEntry
 
 
@@ -29,6 +33,7 @@ class GeminiTimingDialog(QDialog):
         entries: list[GeminiTimingEntry],
         *,
         configured_model: str = DEFAULT_GEMINI_MODEL,
+        configured_thinking_level: str = DEFAULT_GEMINI_THINKING_LEVEL,
         on_clear: Callable[[], None] | None = None,
         parent=None,
     ) -> None:
@@ -38,6 +43,7 @@ class GeminiTimingDialog(QDialog):
 
         self._entries = entries
         self._configured_model = configured_model
+        self._configured_thinking_level = configured_thinking_level
         self._on_clear = on_clear
 
         layout = QVBoxLayout(self)
@@ -82,6 +88,7 @@ class GeminiTimingDialog(QDialog):
         text = format_timing_report(
             self._entries,
             configured_model=self._configured_model,
+            configured_thinking_level=self._configured_thinking_level,
         )
         self.report_edit.setPlainText(text)
         self.clear_btn.setEnabled(bool(self._entries))

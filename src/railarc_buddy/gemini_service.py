@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import atexit
 import io
 import json
 import os
@@ -29,13 +30,23 @@ from railarc_buddy.naming import normalize_equipment_number, normalize_reporting
 
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
 DEFAULT_GEMINI_TIMEOUT_MS = 30_000
+DEFAULT_GEMINI_THINKING_LEVEL = "low"
+DEFAULT_GEMINI_MAX_IMAGE_DIM = 2048
+MIN_GEMINI_MAX_IMAGE_DIM = 1024
+MAX_GEMINI_MAX_IMAGE_DIM = 2048
+
+GEMINI_THINKING_LEVEL_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("low", "Low (Fast — Recommended)"),
+    ("medium", "Medium (Balanced)"),
+    ("high", "High (Thorough)"),
+    ("default", "Model Default (Unconstrained)"),
+)
+
+_VALID_THINKING_LEVELS: frozenset[str] = frozenset(code for code, _ in GEMINI_THINKING_LEVEL_OPTIONS)
 
 AVAILABLE_GEMINI_MODELS: tuple[str, ...] = (
     "gemini-3.8-flash",
     "gemini-4-hydrogen",
-    "gemini-4-argon",
-    "gemini-4-neon",
-    "gemini-4-carbon",
 )
 
 _DEPRECATED_MODEL_PREFIXES: tuple[str, ...] = ("gemini-1.", "gemini-2.")
@@ -48,29 +59,72 @@ def normalize_model_name(model: str | None) -> str:
         return DEFAULT_GEMINI_MODEL
     return cleaned
 
-_PROMPT = """\
+
+def normalize_thinking_level(level: str | None) -> str:
+    """Return a valid thinking level key, defaulting to 'low'."""
+    cleaned = (level or "").strip().lower()
+    if cleaned in _VALID_THINKING_LEVELS:
+        return cleaned
+    return DEFAULT_GEMINI_THINKING_LEVEL
+
+
+def normalize_max_image_dimension(value: int | str | None) -> int:
+    """Clamp Gemini JPEG upload longest-edge dimension to [1024, 2048] px."""
+    if value is None or value == "":
+        return DEFAULT_GEMINI_MAX_IMAGE_DIM
+    try:
+        dim = int(value)
+    except (TypeError, ValueError):
+        return DEFAULT_GEMINI_MAX_IMAGE_DIM
+    return max(MIN_GEMINI_MAX_IMAGE_DIM, min(MAX_GEMINI_MAX_IMAGE_DIM, dim))
+
+
+_SYSTEM_INSTRUCTION = """\
 You are an expert in North American and international railroad equipment roster photography.
-Inspect this photograph of railroad equipment (locomotive, freight car, passenger car, caboose, or maintenance-of-way car).
+Inspect photographs of railroad equipment (locomotive, freight car, passenger car, caboose, or maintenance-of-way car).
 
-Identify the PRIMARY subject vehicle's:
-1. reporting_mark: The railroad reporting mark or owner initials stenciled on the equipment (for example: BNSF, UP, NS, CSXT, TTX, GATX, CN, CP, AMTK, KCS, FURX). Use uppercase letters only, no spaces. If there are multiple vehicles in the background, focus only on the main foreground roster subject.
-2. equipment_number: The road number or equipment number associated with that reporting mark (digits only, e.g. "1234" or "704521", without spaces or punctuation).
-3. other_equipment: Optional array of OTHER clearly readable railroad locomotives or cars visible in the same photo that are NOT the primary subject, each as {"reporting_mark": "string", "equipment_number": "string"}. Only include equipment whose mark and number are both clearly legible; return [] if none.
+Identify the PRIMARY foreground subject vehicle's:
+1. reporting_mark: Railroad reporting mark or owner initials stenciled on the equipment (e.g. BNSF, UP, NS, CSXT, TTX, GATX, CN, CP, AMTK, KCS, FURX). Uppercase letters only, no spaces.
+2. equipment_number: Road number or equipment number associated with that reporting mark (digits only, e.g. "1234" or "704521", no spaces or punctuation).
+3. other_equipment: Array of OTHER clearly legible railroad locomotives or cars visible in the same photo that are NOT the primary subject, each as {"reporting_mark": "...", "equipment_number": "..."}. Return [] if none.
 4. confidence: "high", "medium", or "low".
-5. notes: Brief 1-sentence note explaining what you read or any ambiguity (e.g., weathered stencil, partially obscured).
+5. notes: Very brief note (max 8 words) only if helpful (e.g. "weathered stencil" or "partially obscured"), otherwise empty string.
 
-Return ONLY valid JSON matching this schema:
-{
-  "reporting_mark": "string",
-  "equipment_number": "string",
-  "other_equipment": [
-    {"reporting_mark": "string", "equipment_number": "string"}
-  ],
-  "confidence": "high" | "medium" | "low",
-  "notes": "string"
-}
-If you cannot determine a field, return an empty string for it (or [] for other_equipment).
+If you cannot determine a field, return an empty string (or [] for other_equipment).
 """
+
+_USER_PROMPT = (
+    "Identify the primary railroad equipment reporting mark, equipment number, "
+    "and any other clearly legible equipment in this photo."
+)
+
+_RESPONSE_JSON_SCHEMA: dict[str, object] = {
+    "type": "object",
+    "properties": {
+        "reporting_mark": {"type": "string"},
+        "equipment_number": {"type": "string"},
+        "other_equipment": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "reporting_mark": {"type": "string"},
+                    "equipment_number": {"type": "string"},
+                },
+                "required": ["reporting_mark", "equipment_number"],
+            },
+        },
+        "confidence": {"type": "string", "enum": ["high", "medium", "low"]},
+        "notes": {"type": "string"},
+    },
+    "required": [
+        "reporting_mark",
+        "equipment_number",
+        "other_equipment",
+        "confidence",
+        "notes",
+    ],
+}
 
 
 class GeminiConfigError(RuntimeError):
@@ -164,11 +218,90 @@ def _parse_response_json(raw_text: str) -> DetectionResult:
     )
 
 
+_CLIENT_LOCK = threading.Lock()
+_SHARED_CLIENT: object | None = None
+_SHARED_CLIENT_KEY: tuple[str, int, object] | None = None
+
+
+def _close_client_safely(client: object | None) -> None:
+    if client is None:
+        return
+    close_fn = getattr(client, "close", None)
+    if callable(close_fn):
+        try:
+            close_fn()
+        except Exception:
+            pass
+
+
+def close_shared_client(target: object | None = None) -> None:
+    """Close and clear the cached persistent Gemini client (thread-safe).
+
+    If *target* is given, clears the shared slot only if it holds *target* and
+    closes *target* (ensuring a cancelled worker never leaves a closed client in
+    the shared cache).
+    """
+    global _SHARED_CLIENT, _SHARED_CLIENT_KEY
+    to_close: object | None = None
+    with _CLIENT_LOCK:
+        if target is None:
+            to_close = _SHARED_CLIENT
+            _SHARED_CLIENT = None
+            _SHARED_CLIENT_KEY = None
+        else:
+            if _SHARED_CLIENT is target:
+                _SHARED_CLIENT = None
+                _SHARED_CLIENT_KEY = None
+            to_close = target
+    _close_client_safely(to_close)
+
+
+atexit.register(close_shared_client)
+
+
+def _get_or_create_client(
+    api_key: str,
+    timeout_ms: int,
+    genai_mod,
+    types_mod,
+) -> tuple[object, bool]:
+    """Return a persistent genai.Client for (api_key, timeout_ms), reusing HTTP connections."""
+    global _SHARED_CLIENT, _SHARED_CLIENT_KEY
+    client_factory = genai_mod.Client
+    key = (api_key, timeout_ms, client_factory)
+
+    with _CLIENT_LOCK:
+        if _SHARED_CLIENT is not None and _SHARED_CLIENT_KEY == key:
+            return _SHARED_CLIENT, True
+
+    http_options = types_mod.HttpOptions(timeout=timeout_ms) if timeout_ms > 0 else None
+    new_client = client_factory(api_key=api_key, http_options=http_options)
+
+    old_client: object | None = None
+    with _CLIENT_LOCK:
+        if _SHARED_CLIENT is not None and _SHARED_CLIENT_KEY == key:
+            # Another thread populated an identical client while we were building one
+            old_client = new_client
+            result_client = _SHARED_CLIENT
+            reused = True
+        else:
+            old_client = _SHARED_CLIENT
+            _SHARED_CLIENT = new_client
+            _SHARED_CLIENT_KEY = key
+            result_client = new_client
+            reused = False
+
+    _close_client_safely(old_client)
+    return result_client, reused
+
+
 def detect_reporting_marks(
     image_path: Path,
     api_key: str = "",
     model: str = DEFAULT_GEMINI_MODEL,
     *,
+    thinking_level: str = DEFAULT_GEMINI_THINKING_LEVEL,
+    max_image_dimension: int = DEFAULT_GEMINI_MAX_IMAGE_DIM,
     timeout_ms: int = DEFAULT_GEMINI_TIMEOUT_MS,
     cancel_event: threading.Event | None = None,
     on_client_created: Callable[[object], None] | None = None,
@@ -197,42 +330,52 @@ def detect_reporting_marks(
         ) from exc
     import_ms = (time.perf_counter() - t_import0) * 1000.0
 
+    resolved_max_dim = normalize_max_image_dimension(max_image_dimension)
     t_prep0 = time.perf_counter()
-    image_bytes, orig_size, upload_size = _prepare_jpeg_payload(image_path)
+    image_bytes, orig_size, upload_size = _prepare_jpeg_payload(
+        image_path,
+        max_dimension=resolved_max_dim,
+    )
     prep_ms = (time.perf_counter() - t_prep0) * 1000.0
 
     if cancel_event is not None and cancel_event.is_set():
         raise GeminiCancelledError("Gemini detection cancelled.")
 
     resolved_model = normalize_model_name(model)
+    resolved_thinking = normalize_thinking_level(thinking_level)
+    thinking_cfg = None
+    if resolved_thinking != "default":
+        level_enum = getattr(types.ThinkingLevel, resolved_thinking.upper(), None)
+        if level_enum is not None:
+            thinking_cfg = types.ThinkingConfig(thinking_level=level_enum)
+
+    gen_config_kwargs: dict[str, object] = {
+        "system_instruction": _SYSTEM_INSTRUCTION,
+        "response_mime_type": "application/json",
+        "response_json_schema": _RESPONSE_JSON_SCHEMA,
+        "temperature": 0.1,
+    }
+    if thinking_cfg is not None:
+        gen_config_kwargs["thinking_config"] = thinking_cfg
+
     t_client0 = time.perf_counter()
-    http_options = types.HttpOptions(timeout=timeout_ms) if timeout_ms > 0 else None
-    client = genai.Client(api_key=resolved_key, http_options=http_options)
+    client, client_reused = _get_or_create_client(resolved_key, timeout_ms, genai, types)
     client_ms = (time.perf_counter() - t_client0) * 1000.0
     if on_client_created is not None:
         on_client_created(client)
 
-    try:
-        if cancel_event is not None and cancel_event.is_set():
-            raise GeminiCancelledError("Gemini detection cancelled.")
-        t_api0 = time.perf_counter()
-        response = client.models.generate_content(
-            model=resolved_model,
-            contents=[
-                types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg"),
-                _PROMPT,
-            ],
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                temperature=0.1,
-            ),
-        )
-        api_ms = (time.perf_counter() - t_api0) * 1000.0
-    finally:
-        try:
-            client.close()
-        except Exception:
-            pass
+    if cancel_event is not None and cancel_event.is_set():
+        raise GeminiCancelledError("Gemini detection cancelled.")
+    t_api0 = time.perf_counter()
+    response = client.models.generate_content(
+        model=resolved_model,
+        contents=[
+            types.Part.from_bytes(data=image_bytes, mime_type="image/jpeg"),
+            _USER_PROMPT,
+        ],
+        config=types.GenerateContentConfig(**gen_config_kwargs),
+    )
+    api_ms = (time.perf_counter() - t_api0) * 1000.0
 
     if cancel_event is not None and cancel_event.is_set():
         raise GeminiCancelledError("Gemini detection cancelled.")
@@ -256,9 +399,11 @@ def detect_reporting_marks(
 
     result.timing = GeminiTiming(
         model=resolved_model,
+        thinking_level=resolved_thinking,
         import_ms=import_ms,
         prep_ms=prep_ms,
         client_ms=client_ms,
+        client_reused=client_reused,
         api_ms=api_ms,
         parse_ms=parse_ms,
         total_ms=total_ms,
@@ -289,12 +434,18 @@ def format_timing_brief(timing: GeminiTiming) -> str:
 def format_timing_detail(timing: GeminiTiming) -> str:
     """Multi-line breakdown suitable for tooltips and diagnostics."""
     kb = timing.upload_bytes / 1024.0
+    model_line = (
+        f"Model: {timing.model} (thinking: {timing.thinking_level})"
+        if timing.thinking_level
+        else f"Model: {timing.model}"
+    )
+    client_tag = "reused" if timing.client_reused else "new"
     lines = [
-        f"Model: {timing.model}",
+        model_line,
         (
             f"Total: {timing.total_ms / 1000.0:.2f}s "
             f"(import {timing.import_ms:.0f}ms, prep {timing.prep_ms:.0f}ms, "
-            f"client {timing.client_ms:.0f}ms, API {timing.api_ms:.0f}ms, "
+            f"client {timing.client_ms:.0f}ms/{client_tag}, API {timing.api_ms:.0f}ms, "
             f"parse {timing.parse_ms:.0f}ms)"
         ),
         (
@@ -322,13 +473,14 @@ def format_timing_report(
     entries: list[GeminiTimingEntry],
     *,
     configured_model: str = DEFAULT_GEMINI_MODEL,
+    configured_thinking_level: str = DEFAULT_GEMINI_THINKING_LEVEL,
 ) -> str:
     """Build a shareable, key-free plain-text timing report for troubleshooting."""
     lines = [
         f"RailARC Buddy {__version__} — Gemini Timing Report",
         f"OS: {platform.platform()}",
         f"Python: {sys.version.split()[0]}",
-        f"Configured model: {configured_model}",
+        f"Configured model: {configured_model} (thinking: {configured_thinking_level})",
         f"Recorded calls: {len(entries)}",
         "",
     ]
@@ -384,14 +536,16 @@ def format_timing_report(
             if t.output_tokens is not None:
                 tok.append(f"out={t.output_tokens}")
             tok_str = f" tok({','.join(tok)})" if tok else ""
+            think_cfg_str = f"/{t.thinking_level}" if t.thinking_level else ""
+            client_tag = "reused" if t.client_reused else "new"
             traffic_str = f" traffic={t.traffic_type}" if t.traffic_type else ""
             lines.append(
                 f"#{idx:02d} [{entry.timestamp}] {entry.trigger:<8} OK   "
                 f"total={t.total_ms/1000:.2f}s (wall={entry.wall_ms/1000:.2f}s) "
                 f"import={t.import_ms:.0f}ms prep={t.prep_ms:.0f}ms "
-                f"client={t.client_ms:.0f}ms api={t.api_ms/1000:.2f}s parse={t.parse_ms:.0f}ms | "
+                f"client={t.client_ms:.0f}ms({client_tag}) api={t.api_ms/1000:.2f}s parse={t.parse_ms:.0f}ms | "
                 f"{t.orig_width}x{t.orig_height}->{t.upload_width}x{t.upload_height} {kb:.0f}KB"
-                f"{tok_str}{traffic_str} | {t.model} | {entry.filename}"
+                f"{tok_str}{traffic_str} | {t.model}{think_cfg_str} | {entry.filename}"
             )
         elif entry.status == "ok":
             lines.append(

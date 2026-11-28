@@ -40,10 +40,15 @@ from railarc_buddy import __author__, __license__, __version__
 from railarc_buddy.config import open_settings
 from railarc_buddy.exif_service import extract_exif_info
 from railarc_buddy.gemini_service import (
+    DEFAULT_GEMINI_MAX_IMAGE_DIM,
     DEFAULT_GEMINI_MODEL,
+    DEFAULT_GEMINI_THINKING_LEVEL,
+    close_shared_client,
     format_timing_brief,
     format_timing_detail,
+    normalize_max_image_dimension,
     normalize_model_name,
+    normalize_thinking_level,
     resolve_api_key,
 )
 from railarc_buddy.gps_track_service import (
@@ -113,6 +118,12 @@ class MainWindow(QMainWindow):
         self._api_key: str = str(self._settings.value("gemini/api_key", "") or "")
         self._gemini_model: str = normalize_model_name(
             str(self._settings.value("gemini/model", DEFAULT_GEMINI_MODEL) or "")
+        )
+        self._gemini_thinking_level: str = normalize_thinking_level(
+            str(self._settings.value("gemini/thinking_level", DEFAULT_GEMINI_THINKING_LEVEL) or "")
+        )
+        self._gemini_max_image_dim: int = normalize_max_image_dimension(
+            self._settings.value("gemini/max_image_dimension", DEFAULT_GEMINI_MAX_IMAGE_DIM)
         )
         self._loupe_diameter: int = int(self._settings.value("viewer/loupe_diameter", 270))
         self._show_thumbnails: bool = self._settings.value(
@@ -729,11 +740,14 @@ class MainWindow(QMainWindow):
                         except Exception:
                             pass
             worker.stop(timeout_ms=150)
+        close_shared_client()
 
     def open_settings(self) -> None:
         dlg = SettingsDialog(
             api_key=self._api_key,
             gemini_model=self._gemini_model,
+            gemini_thinking_level=self._gemini_thinking_level,
+            gemini_max_image_dimension=self._gemini_max_image_dim,
             loupe_diameter=self._loupe_diameter,
             auto_advance=self._auto_advance,
             gps_csv_enabled=self._gps_csv_enabled,
@@ -756,10 +770,25 @@ class MainWindow(QMainWindow):
                 self._gps_csv_max_gap_minutes,
             )
 
+            prev_api_key = self._api_key
             prev_model = self._gemini_model
+            prev_thinking = self._gemini_thinking_level
+            prev_max_dim = self._gemini_max_image_dim
             self._api_key = str(vals["api_key"])
             self._gemini_model = str(vals["gemini_model"])
-            if self._gemini_model != prev_model:
+            self._gemini_thinking_level = normalize_thinking_level(
+                str(vals["gemini_thinking_level"])
+            )
+            self._gemini_max_image_dim = normalize_max_image_dimension(
+                vals["gemini_max_image_dimension"]
+            )
+            if self._api_key != prev_api_key:
+                close_shared_client()
+            if (
+                self._gemini_model != prev_model
+                or self._gemini_thinking_level != prev_thinking
+                or self._gemini_max_image_dim != prev_max_dim
+            ):
                 self._gemini_cache.clear()
             self._gps_csv_enabled = bool(vals["gps_csv_enabled"])
             self._gps_csv_path = str(vals["gps_csv_path"])
@@ -775,6 +804,8 @@ class MainWindow(QMainWindow):
 
             self._settings.setValue("gemini/api_key", self._api_key)
             self._settings.setValue("gemini/model", self._gemini_model)
+            self._settings.setValue("gemini/thinking_level", self._gemini_thinking_level)
+            self._settings.setValue("gemini/max_image_dimension", self._gemini_max_image_dim)
             self._settings.setValue("gps_csv/enabled", self._gps_csv_enabled)
             self._settings.setValue("gps_csv/path", self._gps_csv_path)
             self._settings.setValue("gps_csv/camera_tz", self._gps_csv_camera_tz)
@@ -851,6 +882,7 @@ class MainWindow(QMainWindow):
         dlg = GeminiTimingDialog(
             self._gemini_timing_log,
             configured_model=self._gemini_model,
+            configured_thinking_level=self._gemini_thinking_level,
             parent=self,
         )
         dlg.exec()
@@ -1554,6 +1586,8 @@ class MainWindow(QMainWindow):
             image_path,
             api_key=self._api_key,
             model=self._gemini_model,
+            thinking_level=self._gemini_thinking_level,
+            max_image_dimension=self._gemini_max_image_dim,
         )
         trigger = "prefetch" if not is_active else ("auto" if auto_triggered else "manual")
         self._gemini_req_meta[req_id] = (time.perf_counter(), trigger, self._gemini_model)
