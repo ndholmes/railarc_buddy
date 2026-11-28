@@ -37,8 +37,10 @@ class HoverZoomImageViewer(QWidget):
     folder_dropped = Signal(Path)
 
     MIN_ZOOM = 1.5
+    MIN_FULL_ZOOM = 1.0
     MAX_ZOOM = 12.0
     DEFAULT_ZOOM = 3.5
+    DEFAULT_FULL_ZOOM = 1.0
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -58,6 +60,10 @@ class HoverZoomImageViewer(QWidget):
         )
 
         self._zoom_mode = "loupe"
+        self._mode_zoom_factors: dict[str, float] = {
+            "loupe": self.DEFAULT_ZOOM,
+            "full": self.DEFAULT_FULL_ZOOM,
+        }
         self._zoom_factor = self.DEFAULT_ZOOM
         self._loupe_diameter = 270
         self._hovering = False
@@ -77,17 +83,33 @@ class HoverZoomImageViewer(QWidget):
     def image_dimensions(self) -> tuple[int, int]:
         return self._image_dimensions
 
+    def _min_zoom_for_mode(self, mode: str) -> float:
+        return self.MIN_FULL_ZOOM if mode == "full" else self.MIN_ZOOM
+
+    def _default_zoom_for_mode(self, mode: str) -> float:
+        return self.DEFAULT_FULL_ZOOM if mode == "full" else self.DEFAULT_ZOOM
+
     def set_zoom_mode(self, mode: str) -> None:
         if mode not in {"loupe", "full", "off"}:
             return
+        if self._zoom_mode in self._mode_zoom_factors:
+            self._mode_zoom_factors[self._zoom_mode] = self._zoom_factor
         self._zoom_mode = mode
         self._frozen = False
+        if mode in self._mode_zoom_factors:
+            new_zoom = self._mode_zoom_factors[mode]
+            if new_zoom != self._zoom_factor:
+                self._zoom_factor = new_zoom
+                self.zoom_changed.emit(self._zoom_factor)
         self.update()
 
     def set_zoom_factor(self, factor: float) -> None:
-        clamped = max(self.MIN_ZOOM, min(self.MAX_ZOOM, round(factor, 2)))
+        min_zoom = self._min_zoom_for_mode(self._zoom_mode)
+        clamped = max(min_zoom, min(self.MAX_ZOOM, round(factor, 2)))
         if clamped != self._zoom_factor:
             self._zoom_factor = clamped
+            if self._zoom_mode in self._mode_zoom_factors:
+                self._mode_zoom_factors[self._zoom_mode] = clamped
             self.zoom_changed.emit(self._zoom_factor)
             self.update()
 
@@ -184,6 +206,7 @@ class HoverZoomImageViewer(QWidget):
 
         if (
             self._zoom_mode == "full"
+            and self._zoom_factor > 1.0
             and active_pos is not None
             and self._image_rect.contains(active_pos)
         ):
@@ -360,7 +383,7 @@ class HoverZoomImageViewer(QWidget):
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
             self._frozen = False
-            self.set_zoom_factor(self.DEFAULT_ZOOM)
+            self.set_zoom_factor(self._default_zoom_for_mode(self._zoom_mode))
             self.update()
         super().mouseDoubleClickEvent(event)
 

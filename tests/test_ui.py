@@ -146,6 +146,14 @@ def test_hover_zoom_viewer_renders_all_modes(qapp, tmp_path: Path) -> None:
 
         for mode in ("loupe", "full", "off"):
             viewer.set_zoom_mode(mode)
+            if mode == "full":
+                assert viewer.zoom_factor == pytest.approx(1.0)
+                viewer.set_zoom_factor(0.5)
+                assert viewer.zoom_factor == pytest.approx(1.0)
+                viewer.set_zoom_factor(2.5)
+                assert viewer.zoom_factor == pytest.approx(2.5)
+            elif mode == "loupe":
+                assert viewer.zoom_factor == pytest.approx(3.5)
             pixmap = QPixmap(viewer.size())
             viewer.render(pixmap)
             assert not pixmap.isNull()
