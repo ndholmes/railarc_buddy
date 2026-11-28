@@ -91,6 +91,7 @@ def test_main_window_load_rename_advance_and_undo(qapp, tmp_path: Path) -> None:
         win.mark_edit.setText("bnsf")
         assert win.mark_edit.text() == "BNSF"
         win.number_edit.setText("1234")
+        win.other_cars_edit.setText("UP 844, TTX 154209")
         win.city_edit.setText("Omaha")
         win.state_edit.setText("NE")
         win.country_edit.setText("US")
@@ -112,9 +113,11 @@ def test_main_window_load_rename_advance_and_undo(qapp, tmp_path: Path) -> None:
         assert win.city_edit.text() == "Omaha"
         assert win.state_edit.text() == "NE"
 
-        # Same car on photo 2 -> bumps sequence to -001
-        win.mark_edit.setText("BNSF")
-        win.number_edit.setText("1234")
+        # Copy previous reporting mark, number & other cars -> fills all three and bumps sequence to -001
+        win.copy_prev_equip_btn.click()
+        assert win.mark_edit.text() == "BNSF"
+        assert win.number_edit.text() == "1234"
+        assert win.other_cars_edit.text() == "UP 844, TTX 154209"
         assert win.preview_label.text() == "BNSF-1234-Omaha_NE-[7-Oct-2021]-001.jpg"
 
         # Undo restores first photo
@@ -535,17 +538,24 @@ def test_auto_gemini_checkbox_detects_only_unrenamed_photos(
     p_renamed = photos_dir / "UP-1989-Omaha_NE-[7-Oct-2021]-000.jpg"
     p_unrenamed_1 = photos_dir / "IMG_001.jpg"
     p_unrenamed_2 = photos_dir / "IMG_002.jpg"
+    p_unrenamed_3 = photos_dir / "IMG_003.jpg"
     _make_sample_jpeg(p_renamed, "2021:10:07 09:00:00")
     _make_sample_jpeg(p_unrenamed_1, "2021:10:07 09:05:00")
     _make_sample_jpeg(p_unrenamed_2, "2021:10:07 09:10:00")
+    _make_sample_jpeg(p_unrenamed_3, "2021:10:07 09:15:00")
 
     called_paths: list[Path] = []
 
     def _fake_detect(image_path: Path, *, api_key: str = "", model: str = "") -> DetectionResult:
         called_paths.append(image_path)
+        num_map = {
+            "IMG_001.jpg": "4321",
+            "IMG_002.jpg": "9876",
+            "IMG_003.jpg": "5555",
+        }
         return DetectionResult(
             reporting_mark="BNSF",
-            car_number="4321" if image_path.name == "IMG_001.jpg" else "9876",
+            car_number=num_map.get(image_path.name, "1111"),
             confidence="high",
             notes="Clear stencil",
         )
@@ -560,21 +570,34 @@ def test_auto_gemini_checkbox_detects_only_unrenamed_photos(
         assert win.filename_label.text() == "IMG_001.jpg"
         assert called_paths == []
 
-        # Checking the box triggers auto-detection on current unrenamed empty photo
+        # Checking the box detects current photo AND prefetches the next unrenamed photo (IMG_002)
         win.auto_gemini_check.setChecked(True)
         _wait_for_workers(qapp, win)
-        assert called_paths == [p_unrenamed_1]
+        assert set(called_paths) == {p_unrenamed_1, p_unrenamed_2}
+        assert p_unrenamed_3 not in called_paths  # only prefetches 1 ahead
         assert win.mark_edit.text() == "BNSF"
         assert win.number_edit.text() == "4321"
+        assert p_unrenamed_2 in win._gemini_cache
 
-        # Stepping to next unrenamed photo automatically runs Gemini
+        # Stepping to IMG_002 uses cached result immediately (no duplicate call) and prefetches IMG_003
         win.go_next()
-        _wait_for_workers(qapp, win)
-        assert called_paths == [p_unrenamed_1, p_unrenamed_2]
         assert win.mark_edit.text() == "BNSF"
         assert win.number_edit.text() == "9876"
+        assert "(cached)" in win.gemini_status_label.text()
+        _wait_for_workers(qapp, win)
+        assert called_paths.count(p_unrenamed_2) == 1
+        assert p_unrenamed_3 in called_paths
+        assert p_unrenamed_3 in win._gemini_cache
 
-        # Stepping forward to the already-renamed photo (UP-... sorts after IMG_...) does NOT send it
+        # Stepping to IMG_003 uses cached result immediately; UP-1989 is already renamed so NOT prefetched
+        win.go_next()
+        assert win.mark_edit.text() == "BNSF"
+        assert win.number_edit.text() == "5555"
+        assert "(cached)" in win.gemini_status_label.text()
+        _wait_for_workers(qapp, win)
+        assert p_renamed not in called_paths
+
+        # Stepping forward to the already-renamed photo does NOT send it
         win.go_next()
         _wait_for_workers(qapp, win)
         assert win.filename_label.text() == p_renamed.name

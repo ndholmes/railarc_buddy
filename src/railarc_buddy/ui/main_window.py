@@ -130,17 +130,20 @@ class MainWindow(QMainWindow):
         self._current_geocode: GeocodeResult | None = None
         self._current_gps_coords: tuple[float, float] | None = None
         self._current_gps_source: str = ""
+        self._last_equipment: tuple[str, str, str] = ("", "", "")
         self._last_location: tuple[str, str, str] = ("", "", "")
         self._last_date: date | None = None
         self._last_date_precision: str = "day"
         self._has_last_date: bool = False
         self._undo_stack: list[RenameRecord] = []
 
-        # Async worker tracking
+        # Async worker tracking & Gemini prefetch cache
         self._request_counter = 0
         self._active_geocode_request_id = 0
         self._active_gemini_request_id = 0
         self._active_workers: set = set()
+        self._gemini_cache: dict[Path, DetectionResult] = {}
+        self._gemini_inflight: dict[Path, int] = {}
         self._updating_fields = False
 
         self._build_menu()
@@ -539,6 +542,12 @@ class MainWindow(QMainWindow):
         self.copy_prev_btn.setToolTip("Copy location and date from the last photo")
         self.copy_prev_btn.clicked.connect(self._copy_previous_context)
 
+        self.copy_prev_equip_btn = QPushButton("Copy Previous Mark/Num")
+        self.copy_prev_equip_btn.setToolTip(
+            "Copy reporting mark, car number, and other cars from the previous photo"
+        )
+        self.copy_prev_equip_btn.clicked.connect(self._copy_previous_equipment)
+
         self.undo_btn = QPushButton("Undo Rename")
         self.undo_btn.setToolTip("Undo the last file rename (Ctrl+Z)")
         self.undo_btn.setEnabled(False)
@@ -563,6 +572,7 @@ class MainWindow(QMainWindow):
         bottom_bar.addWidget(self.prev_btn)
         bottom_bar.addWidget(self.next_btn)
         bottom_bar.addWidget(self.copy_prev_btn)
+        bottom_bar.addWidget(self.copy_prev_equip_btn)
         bottom_bar.addStretch(1)
         bottom_bar.addWidget(self.undo_btn)
         bottom_bar.addWidget(self.auto_advance_check)
@@ -631,8 +641,11 @@ class MainWindow(QMainWindow):
                 self._gps_csv_max_gap_minutes,
             )
 
+            prev_model = self._gemini_model
             self._api_key = str(vals["api_key"])
             self._gemini_model = str(vals["gemini_model"])
+            if self._gemini_model != prev_model:
+                self._gemini_cache.clear()
             self._gps_csv_enabled = bool(vals["gps_csv_enabled"])
             self._gps_csv_path = str(vals["gps_csv_path"])
             self._gps_csv_camera_tz = str(vals["gps_csv_camera_tz"])
@@ -743,6 +756,8 @@ class MainWindow(QMainWindow):
         self._settings.setValue("last_directory", str(directory))
         self._images = list_jpeg_files(directory)
         self._undo_stack.clear()
+        self._gemini_cache.clear()
+        self._gemini_inflight.clear()
         self._update_undo_controls()
 
         self.folder_label.setText(str(directory))
@@ -796,7 +811,17 @@ class MainWindow(QMainWindow):
         return None
 
     def _remember_current_context(self) -> None:
-        """Save non-empty location/date so next photo can carry them over if needed."""
+        """Save non-empty equipment/location/date so next photo can reuse them if needed."""
+        mark = self.mark_edit.text().strip()
+        number = self.number_edit.text().strip()
+        other = self.other_cars_edit.text().strip()
+        if mark or number or other:
+            self._last_equipment = (mark, number, other)
+            primary = " ".join(p for p in (mark, number) if p)
+            summary = f"{primary} (+ {other})" if primary and other else (primary or other)
+            self.copy_prev_equip_btn.setToolTip(
+                f"Copy reporting mark, car number, and other cars from the previous photo ({summary})"
+            )
         city = self.city_edit.text().strip()
         state = self.state_edit.text().strip()
         country = self.country_edit.text().strip()
@@ -1004,11 +1029,15 @@ class MainWindow(QMainWindow):
             allow_sticky_fallback=(not has_saved_location and not location_locked),
         )
 
-        # Invalidate any prior in-flight Gemini request, then auto-detect if enabled & unrenamed
+        # Invalidate any prior foreground Gemini request, then auto-detect / prefetch if enabled
         self._request_counter += 1
         self._active_gemini_request_id = self._request_counter
-        if self.auto_gemini_check.isChecked() and parsed_existing is None:
-            self.run_gemini_detection(interactive=False)
+        if self.auto_gemini_check.isChecked():
+            has_xmp_equip = bool(xmp_meta and xmp_meta.reporting_mark and xmp_meta.car_number)
+            if parsed_existing is None and not has_xmp_equip:
+                self.run_gemini_detection(interactive=False)
+            else:
+                self._prefetch_next_gemini_image()
 
         self._refresh_ui_state()
         self._update_preview()
@@ -1279,36 +1308,31 @@ class MainWindow(QMainWindow):
             self._updating_fields = False
         self._update_preview()
 
-    def run_gemini_detection(self, _checked: bool = False, *, interactive: bool = True) -> None:
-        image_path = self.current_image_path()
-        if image_path is None:
-            return
+    def _find_next_unrenamed_image_after(self, index: int) -> Path | None:
+        for i in range(index + 1, len(self._images)):
+            candidate = self._images[i]
+            if parse_existing_filename(candidate) is None:
+                return candidate
+        return None
 
-        if not resolve_api_key(self._api_key):
-            if interactive:
-                QMessageBox.information(
-                    self,
-                    "Gemini API Key Needed",
-                    "Set the GEMINI_API_KEY environment variable or enter your key in "
-                    "File → Settings to use automatic reporting-mark detection.",
-                )
-            else:
-                self.gemini_status_label.setStyleSheet("color: #d97706; font-size: 11px;")
-                self.gemini_status_label.setText(
-                    "Auto-detect skipped: set GEMINI_API_KEY or configure in Settings."
-                )
-            return
-
+    def _start_gemini_worker(
+        self,
+        image_path: Path,
+        *,
+        auto_triggered: bool,
+        is_active: bool,
+    ) -> int:
         self._request_counter += 1
         req_id = self._request_counter
-        self._active_gemini_request_id = req_id
+        self._gemini_inflight[image_path] = req_id
 
-        self.detect_btn.setEnabled(False)
-        self.detect_btn.setText("Detecting with Gemini...")
-        self.gemini_status_label.setStyleSheet("color: #60a5fa; font-size: 11px;")
-        self.gemini_status_label.setText(f"Sending image to {self._gemini_model}...")
+        if is_active:
+            self._active_gemini_request_id = req_id
+            self.detect_btn.setEnabled(False)
+            self.detect_btn.setText("Detecting with Gemini...")
+            self.gemini_status_label.setStyleSheet("color: #60a5fa; font-size: 11px;")
+            self.gemini_status_label.setText(f"Sending image to {self._gemini_model}...")
 
-        auto_triggered = not interactive
         worker = GeminiWorker(
             req_id,
             image_path,
@@ -1327,20 +1351,27 @@ class MainWindow(QMainWindow):
         worker.failed_detect.connect(self._on_gemini_failed)
         self._register_worker(worker)
         worker.start()
+        return req_id
 
-    def _on_gemini_finished(
+    def _prefetch_next_gemini_image(self) -> None:
+        if not self.auto_gemini_check.isChecked():
+            return
+        if not resolve_api_key(self._api_key):
+            return
+        next_path = self._find_next_unrenamed_image_after(self._current_index)
+        if next_path is None:
+            return
+        if next_path in self._gemini_cache or next_path in self._gemini_inflight:
+            return
+        self._start_gemini_worker(next_path, auto_triggered=True, is_active=False)
+
+    def _apply_gemini_result(
         self,
-        request_id: int,
-        image_path: Path,
         result: DetectionResult,
         *,
-        auto_triggered: bool = False,
+        auto_triggered: bool,
+        from_cache: bool = False,
     ) -> None:
-        if request_id != self._active_gemini_request_id:
-            return
-        if self.current_image_path() != image_path:
-            return
-
         self.detect_btn.setEnabled(True)
         self.detect_btn.setText("Detect with Gemini (Ctrl+D)")
 
@@ -1371,6 +1402,8 @@ class MainWindow(QMainWindow):
         color = conf_colors.get(result.confidence, "#6b7280")
         self.gemini_status_label.setStyleSheet(f"color: {color}; font-size: 11px;")
         summary = f"Confidence: {result.confidence}"
+        if from_cache:
+            summary = f"{summary} (cached)"
         if result.notes:
             summary = f"{summary} — {result.notes}"
         self.gemini_status_label.setText(summary)
@@ -1379,7 +1412,79 @@ class MainWindow(QMainWindow):
             4000,
         )
 
+    def run_gemini_detection(self, _checked: bool = False, *, interactive: bool = True) -> None:
+        image_path = self.current_image_path()
+        if image_path is None:
+            return
+
+        if not resolve_api_key(self._api_key):
+            if interactive:
+                QMessageBox.information(
+                    self,
+                    "Gemini API Key Needed",
+                    "Set the GEMINI_API_KEY environment variable or enter your key in "
+                    "File → Settings to use automatic reporting-mark detection.",
+                )
+            else:
+                self.gemini_status_label.setStyleSheet("color: #d97706; font-size: 11px;")
+                self.gemini_status_label.setText(
+                    "Auto-detect skipped: set GEMINI_API_KEY or configure in Settings."
+                )
+            return
+
+        if not interactive:
+            # Instant hit from prefetched cache
+            cached = self._gemini_cache.get(image_path)
+            if cached is not None:
+                self._apply_gemini_result(cached, auto_triggered=True, from_cache=True)
+                self._prefetch_next_gemini_image()
+                return
+
+            # Promote an already in-flight prefetch worker instead of issuing a duplicate call
+            inflight_id = self._gemini_inflight.get(image_path)
+            if inflight_id is not None:
+                self._active_gemini_request_id = inflight_id
+                self.detect_btn.setEnabled(False)
+                self.detect_btn.setText("Detecting with Gemini...")
+                self.gemini_status_label.setStyleSheet("color: #60a5fa; font-size: 11px;")
+                self.gemini_status_label.setText(f"Waiting for {self._gemini_model} result...")
+                self._prefetch_next_gemini_image()
+                return
+
+        self._start_gemini_worker(
+            image_path,
+            auto_triggered=not interactive,
+            is_active=True,
+        )
+        if self.auto_gemini_check.isChecked():
+            self._prefetch_next_gemini_image()
+
+    def _on_gemini_finished(
+        self,
+        request_id: int,
+        image_path: Path,
+        result: DetectionResult,
+        *,
+        auto_triggered: bool = False,
+    ) -> None:
+        if self._gemini_inflight.get(image_path) == request_id:
+            del self._gemini_inflight[image_path]
+
+        if image_path in self._images:
+            self._gemini_cache[image_path] = result
+
+        if request_id != self._active_gemini_request_id:
+            return
+        if self.current_image_path() != image_path:
+            return
+
+        self._apply_gemini_result(result, auto_triggered=auto_triggered, from_cache=False)
+        self._prefetch_next_gemini_image()
+
     def _on_gemini_failed(self, request_id: int, image_path: Path, error: str) -> None:
+        if self._gemini_inflight.get(image_path) == request_id:
+            del self._gemini_inflight[image_path]
+
         if request_id != self._active_gemini_request_id:
             return
         if self.current_image_path() != image_path:
@@ -1443,6 +1548,8 @@ class MainWindow(QMainWindow):
             and not self.number_edit.text().strip()
         ):
             self.run_gemini_detection(interactive=False)
+        else:
+            self._prefetch_next_gemini_image()
 
     def _on_lock_location_toggled(self, checked: bool) -> None:
         self.sticky_location_check.setEnabled(not checked)
@@ -1561,6 +1668,21 @@ class MainWindow(QMainWindow):
     def _on_enter_pressed(self) -> None:
         if self.rename_btn.isEnabled():
             self.rename_current_image()
+
+    def _copy_previous_equipment(self) -> None:
+        if not any(self._last_equipment):
+            self.statusBar().showMessage(
+                "No previous reporting mark, number, or other cars to copy yet.", 3000
+            )
+            return
+        self._updating_fields = True
+        try:
+            self.mark_edit.setText(self._last_equipment[0])
+            self.number_edit.setText(self._last_equipment[1])
+            self.other_cars_edit.setText(self._last_equipment[2])
+        finally:
+            self._updating_fields = False
+        self._update_preview()
 
     def _copy_previous_context(self) -> None:
         if not any(self._last_location) and not self._has_last_date:
@@ -1768,6 +1890,7 @@ class MainWindow(QMainWindow):
                 )
 
         self._remember_current_context()
+        self._gemini_cache.pop(current_path, None)
         self._images[self._current_index] = target
         self._undo_stack.append(
             RenameRecord(
@@ -1864,6 +1987,7 @@ class MainWindow(QMainWindow):
         self.next_btn.setEnabled(has_images and self._current_index < len(self._images) - 1)
         self.detect_btn.setEnabled(has_images)
         self.copy_prev_btn.setEnabled(has_images)
+        self.copy_prev_equip_btn.setEnabled(has_images)
         if not has_images:
             self.counter_label.setText("0 / 0")
             self.rename_btn.setEnabled(False)
