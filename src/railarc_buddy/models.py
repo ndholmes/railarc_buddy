@@ -4,14 +4,22 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
 
 
+@dataclass(frozen=True)
+class EquipmentEntry:
+    """A railroad reporting mark and car number pair."""
+
+    reporting_mark: str
+    car_number: str
+
+
 @dataclass
 class PhotoMetadata:
-    """User-editable metadata used to build the roster photo filename."""
+    """User-editable metadata used to build the roster photo filename and XMP block."""
 
     reporting_mark: str = ""
     car_number: str = ""
@@ -20,6 +28,10 @@ class PhotoMetadata:
     country: str = ""
     photo_date: date | None = None
     date_precision: str = "day"  # "day", "month", "year", or "unknown"
+    other_equipment: list[EquipmentEntry] = field(default_factory=list)
+    notes: str = ""
+    contributor_name: str = ""
+    contributor_user_id: str = ""
 
 
 @dataclass
@@ -67,6 +79,7 @@ class DetectionResult:
     car_number: str
     confidence: str = "medium"
     notes: str = ""
+    other_equipment: list[EquipmentEntry] = field(default_factory=list)
 
 
 @dataclass
@@ -76,3 +89,5 @@ class RenameRecord:
     old_path: Path
     new_path: Path
     image_index: int
+    xmp_modified: bool = False
+    original_xmp_payload: bytes | None = None

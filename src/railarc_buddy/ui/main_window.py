@@ -22,11 +22,13 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMainWindow,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QScrollArea,
     QSplitter,
     QStackedWidget,
     QStatusBar,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -53,15 +55,23 @@ from railarc_buddy.models import (
 )
 from railarc_buddy.naming import (
     MONTH_ABBR,
+    format_other_equipment,
     list_jpeg_files,
     normalize_reporting_mark,
     parse_existing_filename,
     parse_inexact_date,
+    parse_other_equipment,
     resolve_target_path,
 )
 from railarc_buddy.ui.image_viewer import HoverZoomImageViewer
 from railarc_buddy.ui.settings_dialog import SettingsDialog
 from railarc_buddy.ui.workers import CsvGeocodeWorker, GeminiWorker, GeocodeWorker
+from railarc_buddy.ui.xmp_dialog import XmpInspectorDialog
+from railarc_buddy.xmp_service import (
+    read_railarc_xmp,
+    restore_xmp_segment,
+    write_railarc_xmp,
+)
 
 
 class _SelectAllLineEdit(QLineEdit):
@@ -103,12 +113,20 @@ class MainWindow(QMainWindow):
         self._gps_csv_max_gap_minutes: int = int(
             self._settings.value("gps_csv/max_gap_minutes", DEFAULT_MAX_GAP_MINUTES)
         )
+        self._xmp_enabled: bool = self._settings.value("xmp/enabled", True, type=bool)
+        self._contributor_name: str = str(
+            self._settings.value("xmp/contributor_name", "") or ""
+        )
+        self._contributor_user_id: str = str(
+            self._settings.value("xmp/contributor_user_id", "") or ""
+        )
 
         # Directory & image state
         self._directory: Path | None = None
         self._images: list[Path] = []
         self._current_index: int = -1
         self._current_exif: ExifInfo = ExifInfo()
+        self._current_xmp: PhotoMetadata | None = None
         self._current_geocode: GeocodeResult | None = None
         self._current_gps_coords: tuple[float, float] | None = None
         self._current_gps_source: str = ""
@@ -177,6 +195,12 @@ class MainWindow(QMainWindow):
         detect_action.setShortcut(QKeySequence("Ctrl+D"))
         detect_action.triggered.connect(self.run_gemini_detection)
         edit_menu.addAction(detect_action)
+
+        view_menu = menu_bar.addMenu("&View")
+        self._inspect_xmp_action = QAction("&Inspect RailARC XMP...", self)
+        self._inspect_xmp_action.setShortcut(QKeySequence("Ctrl+I"))
+        self._inspect_xmp_action.triggered.connect(self.inspect_xmp)
+        view_menu.addAction(self._inspect_xmp_action)
 
         help_menu = menu_bar.addMenu("&Help")
         about_action = QAction("&About RailARC Buddy", self)
@@ -290,6 +314,17 @@ class MainWindow(QMainWindow):
         self.number_edit.textChanged.connect(self._update_preview)
         self.number_edit.returnPressed.connect(self._on_enter_pressed)
         equip_form.addRow("Car Number:", self.number_edit)
+
+        self.other_cars_edit = QLineEdit()
+        self.other_cars_edit.setPlaceholderText("Optional: e.g. SP 8241, TTX 154209")
+        self.other_cars_edit.setToolTip(
+            "Comma-separated reporting marks & numbers of other cars visible in the photo "
+            "(saved in the RailARC XMP block)."
+        )
+        self.other_cars_edit.setClearButtonEnabled(True)
+        self.other_cars_edit.textChanged.connect(self._update_preview)
+        self.other_cars_edit.returnPressed.connect(self._on_enter_pressed)
+        equip_form.addRow("Other Cars:", self.other_cars_edit)
 
         detect_row = QHBoxLayout()
         self.detect_btn = QPushButton("Detect with Gemini (Ctrl+D)")
@@ -417,6 +452,36 @@ class MainWindow(QMainWindow):
 
         right_layout.addWidget(date_group)
 
+        # --- Notes (XMP, collapsible) ---
+        notes_container = QWidget()
+        notes_outer = QVBoxLayout(notes_container)
+        notes_outer.setContentsMargins(0, 0, 0, 0)
+        notes_outer.setSpacing(4)
+
+        self.notes_toggle_btn = QToolButton()
+        self.notes_toggle_btn.setText("Notes (XMP)")
+        self.notes_toggle_btn.setCheckable(True)
+        self.notes_toggle_btn.setChecked(False)
+        self.notes_toggle_btn.setArrowType(Qt.ArrowType.RightArrow)
+        self.notes_toggle_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.notes_toggle_btn.setStyleSheet(
+            "QToolButton { border: none; font-weight: 600; padding: 2px 0; }"
+        )
+        self.notes_toggle_btn.toggled.connect(self._on_notes_toggled)
+        notes_outer.addWidget(self.notes_toggle_btn)
+
+        self.notes_edit = QPlainTextEdit()
+        self.notes_edit.setPlaceholderText(
+            "Optional notes saved in RailARC XMP (e.g. paint scheme, train symbol, builder details)"
+        )
+        self.notes_edit.setFixedHeight(68)
+        self.notes_edit.setTabChangesFocus(True)
+        self.notes_edit.setVisible(False)
+        self.notes_edit.textChanged.connect(self._on_notes_changed)
+        notes_outer.addWidget(self.notes_edit)
+
+        right_layout.addWidget(notes_container)
+
         # --- Output Filename Preview ---
         preview_group = QGroupBox("New Filename Preview")
         preview_layout = QVBoxLayout(preview_group)
@@ -542,6 +607,9 @@ class MainWindow(QMainWindow):
             gps_csv_path=self._gps_csv_path,
             gps_csv_camera_tz=self._gps_csv_camera_tz,
             gps_csv_max_gap_minutes=self._gps_csv_max_gap_minutes,
+            xmp_enabled=self._xmp_enabled,
+            contributor_name=self._contributor_name,
+            contributor_user_id=self._contributor_user_id,
             config_file=self._settings.fileName(),
             parent=self,
         )
@@ -560,6 +628,9 @@ class MainWindow(QMainWindow):
             self._gps_csv_path = str(vals["gps_csv_path"])
             self._gps_csv_camera_tz = str(vals["gps_csv_camera_tz"])
             self._gps_csv_max_gap_minutes = int(vals["gps_csv_max_gap_minutes"])
+            self._xmp_enabled = bool(vals["xmp_enabled"])
+            self._contributor_name = str(vals["contributor_name"])
+            self._contributor_user_id = str(vals["contributor_user_id"])
             self._loupe_diameter = int(vals["loupe_diameter"])
             self._auto_advance = bool(vals["auto_advance"])
 
@@ -569,6 +640,9 @@ class MainWindow(QMainWindow):
             self._settings.setValue("gps_csv/path", self._gps_csv_path)
             self._settings.setValue("gps_csv/camera_tz", self._gps_csv_camera_tz)
             self._settings.setValue("gps_csv/max_gap_minutes", self._gps_csv_max_gap_minutes)
+            self._settings.setValue("xmp/enabled", self._xmp_enabled)
+            self._settings.setValue("xmp/contributor_name", self._contributor_name)
+            self._settings.setValue("xmp/contributor_user_id", self._contributor_user_id)
             self._settings.setValue("viewer/loupe_diameter", self._loupe_diameter)
             self._settings.setValue("workflow/auto_advance", self._auto_advance)
             self._settings.sync()
@@ -596,6 +670,31 @@ class MainWindow(QMainWindow):
 
             self._update_preview()
             self.statusBar().showMessage("Settings saved.", 3000)
+
+    def inspect_xmp(self, _checked: bool = False) -> None:
+        image_path = self.current_image_path()
+        if image_path is None:
+            start_dir = (
+                str(self._directory)
+                if self._directory and self._directory.is_dir()
+                else str(self._settings.value("last_directory", str(Path.home())))
+            )
+            chosen, _ = QFileDialog.getOpenFileName(
+                self,
+                "Select JPEG Image to Inspect",
+                start_dir,
+                "JPEG Images (*.jpg *.jpeg *.JPG *.JPEG);;All Files (*)",
+            )
+            if not chosen:
+                return
+            image_path = Path(chosen)
+
+        dlg = XmpInspectorDialog(
+            image_path=image_path,
+            start_dir=self._directory or image_path.parent,
+            parent=self,
+        )
+        dlg.exec()
 
     def show_about_dialog(self) -> None:
         QMessageBox.about(
@@ -753,9 +852,20 @@ class MainWindow(QMainWindow):
             meta_bits.append(self._current_exif.camera_model)
         self.image_meta_label.setText("  •  ".join(meta_bits))
 
-        # Check if file is already in RailARC Buddy format
+        # Check for existing RailARC XMP block and/or RailARC Buddy filename
+        self._current_xmp = read_railarc_xmp(image_path)
         parsed_existing = parse_existing_filename(image_path)
         self.renamed_badge.setVisible(parsed_existing is not None)
+
+        xmp_meta = self._current_xmp
+        saved_meta = xmp_meta or parsed_existing
+        has_saved_location = bool(
+            (xmp_meta and (xmp_meta.city or xmp_meta.state or xmp_meta.country))
+            or (
+                parsed_existing
+                and (parsed_existing.city or parsed_existing.state or parsed_existing.country)
+            )
+        )
 
         location_locked = self.lock_location_check.isChecked()
         can_try_csv_gps = (
@@ -772,17 +882,44 @@ class MainWindow(QMainWindow):
             self.detect_btn.setEnabled(True)
             self.detect_btn.setText("Detect with Gemini (Ctrl+D)")
 
-            if parsed_existing is not None:
-                self.mark_edit.setText(parsed_existing.reporting_mark)
-                self.number_edit.setText(parsed_existing.car_number)
+            mark_val = (
+                (xmp_meta.reporting_mark if xmp_meta and xmp_meta.reporting_mark else "")
+                or (parsed_existing.reporting_mark if parsed_existing else "")
+            )
+            num_val = (
+                (xmp_meta.car_number if xmp_meta and xmp_meta.car_number else "")
+                or (parsed_existing.car_number if parsed_existing else "")
+            )
+            if mark_val:
+                self.mark_edit.setText(mark_val)
             else:
                 self.mark_edit.clear()
+            if num_val:
+                self.number_edit.setText(num_val)
+            else:
                 self.number_edit.clear()
+
+            if xmp_meta and xmp_meta.other_equipment:
+                self.other_cars_edit.setText(format_other_equipment(xmp_meta.other_equipment))
+            else:
+                self.other_cars_edit.clear()
+
+            if xmp_meta and xmp_meta.notes:
+                self.notes_edit.setPlainText(xmp_meta.notes)
+                self._set_notes_expanded(True)
+            else:
+                self.notes_edit.clear()
+                self._set_notes_expanded(False)
+            self._refresh_notes_toggle_label()
 
             # Location initialization
             if location_locked:
                 # Preserve current City / State / Country untouched
                 pass
+            elif xmp_meta and (xmp_meta.city or xmp_meta.state or xmp_meta.country):
+                self.city_edit.setText(xmp_meta.city)
+                self.state_edit.setText(xmp_meta.state)
+                self.country_edit.setText(xmp_meta.country)
             elif parsed_existing and (
                 parsed_existing.city or parsed_existing.state or parsed_existing.country
             ):
@@ -804,10 +941,27 @@ class MainWindow(QMainWindow):
                 self.country_edit.clear()
 
             # Date initialization
-            if parsed_existing and (
-                parsed_existing.photo_date is not None
-                or parsed_existing.date_precision == "unknown"
-            ):
+            xmp_has_date = bool(
+                xmp_meta
+                and (xmp_meta.photo_date is not None or xmp_meta.date_precision == "unknown")
+            )
+            file_has_date = bool(
+                parsed_existing
+                and (
+                    parsed_existing.photo_date is not None
+                    or parsed_existing.date_precision == "unknown"
+                )
+            )
+            if xmp_has_date and xmp_meta is not None:
+                if xmp_meta.photo_date is not None:
+                    d = xmp_meta.photo_date
+                    self.date_edit.setDate(QDate(d.year, d.month, d.day))
+                self._set_date_precision(xmp_meta.date_precision)
+                if exif_date_str:
+                    self.date_status_label.setText(f"From RailARC XMP (EXIF: {exif_date_str})")
+                else:
+                    self.date_status_label.setText("From RailARC XMP")
+            elif file_has_date and parsed_existing is not None:
                 if parsed_existing.photo_date is not None:
                     d = parsed_existing.photo_date
                     self.date_edit.setDate(QDate(d.year, d.month, d.day))
@@ -837,8 +991,8 @@ class MainWindow(QMainWindow):
         # Even when location is locked, resolve coordinates for display without overwriting fields
         self._start_gps_lookup_for_current_image(
             image_path,
-            parsed_existing=parsed_existing,
-            allow_sticky_fallback=(parsed_existing is None and not location_locked),
+            parsed_existing=saved_meta if has_saved_location else None,
+            allow_sticky_fallback=(not has_saved_location and not location_locked),
         )
 
         # Invalidate any prior in-flight Gemini request, then auto-detect if enabled & unrenamed
@@ -1191,6 +1345,10 @@ class MainWindow(QMainWindow):
                 not auto_triggered or not self.number_edit.text().strip()
             ):
                 self.number_edit.setText(result.car_number)
+            if result.other_equipment and (
+                not auto_triggered or not self.other_cars_edit.text().strip()
+            ):
+                self.other_cars_edit.setText(format_other_equipment(result.other_equipment))
         finally:
             self._updating_fields = False
 
@@ -1233,6 +1391,35 @@ class MainWindow(QMainWindow):
 
     def _on_auto_advance_toggled(self, checked: bool) -> None:
         self._auto_advance = checked
+
+    def _set_notes_expanded(self, expanded: bool) -> None:
+        self.notes_toggle_btn.blockSignals(True)
+        self.notes_toggle_btn.setChecked(expanded)
+        self.notes_toggle_btn.setArrowType(
+            Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.RightArrow
+        )
+        self.notes_toggle_btn.blockSignals(False)
+        self.notes_edit.setVisible(expanded)
+
+    def _refresh_notes_toggle_label(self) -> None:
+        has_notes = bool(self.notes_edit.toPlainText().strip())
+        if has_notes and not self.notes_toggle_btn.isChecked():
+            self.notes_toggle_btn.setText("Notes (XMP) •")
+        else:
+            self.notes_toggle_btn.setText("Notes (XMP)")
+
+    def _on_notes_toggled(self, checked: bool) -> None:
+        self.notes_toggle_btn.setArrowType(
+            Qt.ArrowType.DownArrow if checked else Qt.ArrowType.RightArrow
+        )
+        self.notes_edit.setVisible(checked)
+        self._refresh_notes_toggle_label()
+        if checked and not self._updating_fields:
+            self.notes_edit.setFocus()
+
+    def _on_notes_changed(self) -> None:
+        self._refresh_notes_toggle_label()
+        self._update_preview()
 
     def _on_auto_gemini_toggled(self, checked: bool) -> None:
         if not checked:
@@ -1389,6 +1576,7 @@ class MainWindow(QMainWindow):
     def current_metadata(self) -> PhotoMetadata:
         date_precision = self._current_date_precision()
         photo_date = self._current_parsed_date(date_precision)
+        other_equipment, _ = parse_other_equipment(self.other_cars_edit.text())
 
         return PhotoMetadata(
             reporting_mark=self.mark_edit.text().strip(),
@@ -1398,6 +1586,10 @@ class MainWindow(QMainWindow):
             country=self.country_edit.text().strip(),
             photo_date=photo_date,
             date_precision=date_precision,
+            other_equipment=other_equipment,
+            notes=self.notes_edit.toPlainText().strip(),
+            contributor_name=self._contributor_name,
+            contributor_user_id=self._contributor_user_id,
         )
 
     def _update_preview(self) -> None:
@@ -1408,10 +1600,21 @@ class MainWindow(QMainWindow):
         if current_path is None or self._directory is None:
             self.preview_label.setText("—")
             self.preview_note_label.setText("")
+            self.rename_btn.setText("Rename")
             self.rename_btn.setEnabled(False)
             return
 
         meta = self.current_metadata()
+        _, invalid_other = parse_other_equipment(self.other_cars_edit.text())
+        if invalid_other:
+            self.preview_label.setText("Invalid entry in Other Cars")
+            self.preview_note_label.setText(
+                f"Could not parse: {', '.join(invalid_other)} (use 'MARK NUMBER', e.g. SP 8241, TTX 154209)"
+            )
+            self.rename_btn.setText("Rename")
+            self.rename_btn.setEnabled(False)
+            return
+
         if meta.date_precision in {"month", "year"} and meta.photo_date is None:
             if meta.date_precision == "month":
                 self.preview_label.setText("Enter month & year (e.g. Aug-1987)")
@@ -1421,12 +1624,14 @@ class MainWindow(QMainWindow):
             else:
                 self.preview_label.setText("Enter 4-digit year (e.g. 1987)")
                 self.preview_note_label.setText("")
+            self.rename_btn.setText("Rename")
             self.rename_btn.setEnabled(False)
             return
 
         if not meta.reporting_mark or not meta.car_number:
             self.preview_label.setText("Enter reporting mark and car number")
             self.preview_note_label.setText("")
+            self.rename_btn.setText("Rename")
             self.rename_btn.setEnabled(False)
             return
 
@@ -1438,16 +1643,26 @@ class MainWindow(QMainWindow):
         if target is None:
             self.preview_label.setText("—")
             self.preview_note_label.setText("")
+            self.rename_btn.setText("Rename")
             self.rename_btn.setEnabled(False)
             return
 
         self.preview_label.setText(target.name)
 
         if target.name == current_path.name:
-            self.preview_note_label.setText("Current file already has this exact name.")
-            self.rename_btn.setEnabled(False)
+            if self._xmp_enabled and meta != self._current_xmp:
+                self.preview_note_label.setText(
+                    "Filename unchanged — click Update XMP to write RailARC metadata."
+                )
+                self.rename_btn.setText("Update XMP")
+                self.rename_btn.setEnabled(True)
+            else:
+                self.preview_note_label.setText("Current file already has this exact name.")
+                self.rename_btn.setText("Rename")
+                self.rename_btn.setEnabled(False)
             return
 
+        self.rename_btn.setText("Rename")
         seq_str = target.stem.rsplit("-", 1)[-1]
         if seq_str != "000":
             self.preview_note_label.setText(
@@ -1465,6 +1680,17 @@ class MainWindow(QMainWindow):
     def rename_current_image(self) -> None:
         current_path = self.current_image_path()
         if current_path is None or self._directory is None:
+            return
+
+        _, invalid_other = parse_other_equipment(self.other_cars_edit.text())
+        if invalid_other:
+            QMessageBox.warning(
+                self,
+                "Invalid Other Cars",
+                f"Could not parse Other Cars entries: {', '.join(invalid_other)}\n"
+                "Use comma-separated 'MARK NUMBER' pairs (e.g. SP 8241, TTX 154209).",
+            )
+            self.other_cars_edit.setFocus()
             return
 
         meta = self.current_metadata()
@@ -1491,11 +1717,15 @@ class MainWindow(QMainWindow):
             meta,
             current_path=current_path,
         )
-        if target is None or target.name == current_path.name:
+        if target is None:
+            return
+
+        same_name = target.name == current_path.name
+        if same_name and not (self._xmp_enabled and meta != self._current_xmp):
             return
 
         # Safety check: never overwrite a distinct existing file
-        if target.exists() and target.name.lower() != current_path.name.lower():
+        if not same_name and target.exists() and target.name.lower() != current_path.name.lower():
             QMessageBox.critical(
                 self,
                 "Collision Error",
@@ -1503,15 +1733,30 @@ class MainWindow(QMainWindow):
             )
             return
 
-        try:
-            current_path.rename(target)
-        except OSError as exc:
-            QMessageBox.critical(
-                self,
-                "Rename Failed",
-                f"Could not rename file:\n{exc}",
-            )
-            return
+        if not same_name:
+            try:
+                current_path.rename(target)
+            except OSError as exc:
+                QMessageBox.critical(
+                    self,
+                    "Rename Failed",
+                    f"Could not rename file:\n{exc}",
+                )
+                return
+
+        xmp_modified = False
+        original_xmp_payload: bytes | None = None
+        if self._xmp_enabled:
+            try:
+                original_xmp_payload = write_railarc_xmp(target, meta)
+                xmp_modified = True
+                self._current_xmp = meta
+            except Exception as exc:
+                QMessageBox.warning(
+                    self,
+                    "XMP Write Warning",
+                    f"File was saved, but writing RailARC XMP metadata failed:\n{exc}",
+                )
 
         self._remember_current_context()
         self._images[self._current_index] = target
@@ -1520,13 +1765,23 @@ class MainWindow(QMainWindow):
                 old_path=current_path,
                 new_path=target,
                 image_index=self._current_index,
+                xmp_modified=xmp_modified,
+                original_xmp_payload=original_xmp_payload,
             )
         )
         self._update_undo_controls()
 
         self.filename_label.setText(target.name)
         self.renamed_badge.setVisible(True)
-        self.statusBar().showMessage(f"Renamed {current_path.name} → {target.name}", 5000)
+        if same_name:
+            self.statusBar().showMessage(f"Updated RailARC XMP in {target.name}", 5000)
+        elif xmp_modified:
+            self.statusBar().showMessage(
+                f"Renamed {current_path.name} → {target.name} (XMP embedded)",
+                5000,
+            )
+        else:
+            self.statusBar().showMessage(f"Renamed {current_path.name} → {target.name}", 5000)
 
         if self._auto_advance and self._current_index < len(self._images) - 1:
             self._show_image(self._current_index + 1)
@@ -1547,8 +1802,10 @@ class MainWindow(QMainWindow):
             )
             return
 
+        same_name = record.old_path.name == record.new_path.name
         if (
-            record.old_path.exists()
+            not same_name
+            and record.old_path.exists()
             and record.old_path.name.lower() != record.new_path.name.lower()
         ):
             QMessageBox.warning(
@@ -1558,19 +1815,34 @@ class MainWindow(QMainWindow):
             )
             return
 
-        try:
-            record.new_path.rename(record.old_path)
-        except OSError as exc:
-            QMessageBox.critical(self, "Undo Failed", f"Could not restore filename:\n{exc}")
-            return
+        if record.xmp_modified:
+            try:
+                restore_xmp_segment(record.new_path, record.original_xmp_payload)
+            except Exception as exc:
+                QMessageBox.critical(
+                    self,
+                    "Undo Failed",
+                    f"Could not restore original XMP metadata:\n{exc}",
+                )
+                return
+
+        if not same_name:
+            try:
+                record.new_path.rename(record.old_path)
+            except OSError as exc:
+                QMessageBox.critical(self, "Undo Failed", f"Could not restore filename:\n{exc}")
+                return
 
         if 0 <= record.image_index < len(self._images):
             self._images[record.image_index] = record.old_path
             self._show_image(record.image_index)
-        self.statusBar().showMessage(
-            f"Undid rename: {record.new_path.name} → {record.old_path.name}",
-            5000,
-        )
+        if same_name:
+            self.statusBar().showMessage(f"Undid XMP update on {record.old_path.name}", 5000)
+        else:
+            self.statusBar().showMessage(
+                f"Undid rename: {record.new_path.name} → {record.old_path.name}",
+                5000,
+            )
 
     def _update_undo_controls(self) -> None:
         has_undo = bool(self._undo_stack)

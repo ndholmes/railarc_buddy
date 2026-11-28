@@ -15,7 +15,8 @@ Cross-platform (Windows & Linux) PySide6 desktop application for renaming railro
   - For the US and Canada, uses the 2-letter state or province abbreviation only (e.g., `Omaha_NE`, `Winnipeg_MB`). For all other countries, uses the 2-character ISO 3166 country code (e.g., `York_GB`, `Munich_DE`).
 - **EXIF Date & Offline Reverse Geocoding**: Automatically extracts capture date (`DateTimeOriginal` / `DateTimeDigitized` / `DateTime`) and GPS coordinates from EXIF, resolving city/state/country offline via `reverse_geocoder`.
 - **Optional CSV GPS Track Fallback**: In **File → Settings**, point to a headerless CSV track log (`unix_timestamp, latitude, longitude, ...`) so photos without EXIF GPS automatically interpolate their coordinates from the photo's EXIF timestamp (honoring EXIF `OffsetTimeOriginal` or a configurable camera timezone, with a configurable max gap limit).
-- **Gemini Reporting Mark Detection**: Click **Detect with Gemini** (`Ctrl+D`) to send the current photo to Gemini and populate the reporting mark and car number automatically, or enable **Auto-detect unrenamed photos with Gemini** to run detection automatically as you step through unrenamed photos.
+- **Gemini Reporting Mark Detection**: Click **Detect with Gemini** (`Ctrl+D`) to send the current photo to Gemini and populate the reporting mark, car number, and readable secondary cars automatically, or enable **Auto-detect unrenamed photos with Gemini** to run detection automatically as you step through unrenamed photos.
+- **Lossless RailARC XMP Metadata**: On rename (configurable in **File → Settings**), losslessly embeds a custom `https://railarc.org/ns/xmp/1.0/` XMP block into the JPEG (primary car, secondary/other cars, location, date + precision, contributor name, and contributor user ID) without re-compressing pixels or disturbing existing EXIF/XMP tags.
 - **Fast Batch Workflow**: **Lock current location** toggle (preserves City/State/Country with a red locked warning while still displaying what EXIF/CSV GPS resolves to), carry-over toggles for Location and Date, live filename preview, auto-advance after rename, and **Undo Last Rename** (`Ctrl+Z`).
 
 ## Setup
@@ -73,6 +74,7 @@ RailARC Buddy stores its settings in an INI-format `.conf` file on all platforms
 | `Alt+Left` / `PgUp` | Previous photo |
 | `Alt+Right` / `PgDown` | Next photo |
 | `Ctrl+Z` | Undo last rename |
+| `Ctrl+I` | Inspect RailARC XMP metadata (current or any JPEG) |
 | `Ctrl+,` | Open Settings |
 | Mouse Wheel (over photo) | Adjust zoom level (`1.5x`–`12x`) |
 | Left Click (over photo) | Lock / unlock zoom position |

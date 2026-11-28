@@ -13,6 +13,7 @@ from railarc_buddy.gemini_service import (
     normalize_model_name,
 )
 from railarc_buddy.geocode_service import reverse_geocode
+from railarc_buddy.models import EquipmentEntry
 from railarc_buddy.regions import abbreviate_region
 
 
@@ -43,6 +44,11 @@ def test_gemini_parse_response_json() -> None:
     {
       "reporting_mark": "bnsf ",
       "car_number": "1234",
+      "other_equipment": [
+        {"reporting_mark": "bnsf", "car_number": "1234"},
+        {"reporting_mark": "sp", "car_number": "8241"},
+        {"reporting_mark": "ttx", "car_number": "154209"}
+      ],
       "confidence": "high",
       "notes": "Clear cab side lettering."
     }
@@ -50,6 +56,10 @@ def test_gemini_parse_response_json() -> None:
     parsed = _parse_response_json(raw)
     assert parsed.reporting_mark == "BNSF"
     assert parsed.car_number == "1234"
+    assert parsed.other_equipment == [
+        EquipmentEntry("SP", "8241"),
+        EquipmentEntry("TTX", "154209"),
+    ]
     assert parsed.confidence == "high"
     assert "cab side" in parsed.notes
 

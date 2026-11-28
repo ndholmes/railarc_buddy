@@ -8,7 +8,7 @@ import re
 from datetime import date
 from pathlib import Path
 
-from railarc_buddy.models import PhotoMetadata
+from railarc_buddy.models import EquipmentEntry, PhotoMetadata
 from railarc_buddy.regions import CA_PROVINCES, US_STATES, abbreviate_region
 
 _US_COUNTRY_CODES: frozenset[str] = frozenset({"US", "USA"})
@@ -93,9 +93,57 @@ def list_jpeg_files(directory: Path) -> list[Path]:
     return files
 
 
+_OTHER_EQUIP_SPLIT_RE = re.compile(r"[,;\n]+")
+_OTHER_EQUIP_ITEM_RE = re.compile(r"^\s*([A-Za-z]{1,4})[\s\-]+([A-Za-z0-9]+)\s*$")
+
+
 def normalize_reporting_mark(value: str) -> str:
     """Normalize a reporting mark to at most 4 uppercase ASCII letters."""
     return "".join(ch for ch in value.upper() if "A" <= ch <= "Z")[:4]
+
+
+def normalize_car_number(value: str) -> str:
+    """Normalize a road/car number to alphanumeric characters only."""
+    return re.sub(r"[^0-9A-Za-z]", "", value.upper())
+
+
+def parse_other_equipment(text: str) -> tuple[list[EquipmentEntry], list[str]]:
+    """Parse a comma/semicolon-separated list of secondary cars (e.g. 'SP 8241, TTX 154209').
+
+    Returns `(entries, invalid_tokens)`. Entries are normalized and deduplicated
+    while preserving order.
+    """
+    if not text or not text.strip():
+        return [], []
+
+    entries: list[EquipmentEntry] = []
+    seen: set[EquipmentEntry] = set()
+    invalid: list[str] = []
+
+    for raw_item in _OTHER_EQUIP_SPLIT_RE.split(text):
+        item = raw_item.strip()
+        if not item:
+            continue
+        match = _OTHER_EQUIP_ITEM_RE.match(item)
+        if not match:
+            invalid.append(item)
+            continue
+        mark = normalize_reporting_mark(match.group(1))
+        number = normalize_car_number(match.group(2))
+        if not mark or not number:
+            invalid.append(item)
+            continue
+        entry = EquipmentEntry(reporting_mark=mark, car_number=number)
+        if entry not in seen:
+            seen.add(entry)
+            entries.append(entry)
+
+    return entries, invalid
+
+
+def format_other_equipment(entries: list[EquipmentEntry]) -> str:
+    """Format secondary equipment entries for display in the UI line edit."""
+    return ", ".join(f"{e.reporting_mark} {e.car_number}" for e in entries)
 
 
 def sanitize_token(value: str, replace_spaces: str = "_") -> str:

@@ -17,9 +17,11 @@ from PySide6.QtWidgets import QApplication
 
 from railarc_buddy.config import open_settings
 from railarc_buddy.gps_track_service import clear_track_cache
-from railarc_buddy.models import DetectionResult
+from railarc_buddy.models import DetectionResult, EquipmentEntry
 from railarc_buddy.ui.main_window import MainWindow
 from railarc_buddy.ui.settings_dialog import SettingsDialog
+from railarc_buddy.ui.xmp_dialog import XmpInspectorDialog
+from railarc_buddy.xmp_service import read_railarc_xmp, write_railarc_xmp
 
 
 @pytest.fixture(scope="module")
@@ -163,6 +165,9 @@ def test_settings_dialog_gps_csv_fields(qapp, tmp_path: Path) -> None:
         gps_csv_path=csv_path,
         gps_csv_camera_tz="-06:00",
         gps_csv_max_gap_minutes=90,
+        xmp_enabled=True,
+        contributor_name="Nathan Holmes",
+        contributor_user_id="1042",
     )
     try:
         vals = dlg.values()
@@ -170,6 +175,9 @@ def test_settings_dialog_gps_csv_fields(qapp, tmp_path: Path) -> None:
         assert vals["gps_csv_path"] == csv_path
         assert vals["gps_csv_camera_tz"] == "-06:00"
         assert vals["gps_csv_max_gap_minutes"] == 90
+        assert vals["xmp_enabled"] is True
+        assert vals["contributor_name"] == "Nathan Holmes"
+        assert vals["contributor_user_id"] == "1042"
     finally:
         dlg.close()
 
@@ -573,3 +581,147 @@ def test_auto_gemini_checkbox_detects_only_unrenamed_photos(
     finally:
         win.close()
         clear_track_cache()
+
+
+def test_main_window_embeds_reads_updates_and_undoes_railarc_xmp(qapp, tmp_path: Path) -> None:
+    photos_dir = tmp_path / "photos"
+    photos_dir.mkdir()
+    p1 = photos_dir / "IMG_001.jpg"
+    p2 = photos_dir / "IMG_002.jpg"
+    _make_sample_jpeg(p1, "2021:10:07 09:15:00")
+    _make_sample_jpeg(p2, "2021:10:07 09:20:00")
+
+    conf_file = tmp_path / "railarc-buddy.conf"
+    settings = open_settings(conf_file)
+    settings.setValue("xmp/enabled", True)
+    settings.setValue("xmp/contributor_name", "Nathan Holmes")
+    settings.setValue("xmp/contributor_user_id", "1042")
+    settings.sync()
+
+    win = MainWindow(initial_dir=photos_dir, config_path=conf_file)
+    try:
+        # Notes section starts collapsed when photo has no notes
+        assert not win.notes_toggle_btn.isChecked()
+        assert not win.notes_edit.isVisibleTo(win)
+
+        win.mark_edit.setText("DRGW")
+        win.number_edit.setText("5371")
+        win.other_cars_edit.setText("SP 8241, TTX 154209")
+        win.notes_toggle_btn.setChecked(True)
+        assert win.notes_edit.isVisibleTo(win)
+        win.notes_edit.setPlainText("Fresh out of Burnham Shops")
+        win.city_edit.setText("Pueblo")
+        win.state_edit.setText("CO")
+        win.country_edit.setText("US")
+
+        # Invalid other_cars disables rename until fixed
+        win.other_cars_edit.setText("SP 8241, INVALID")
+        assert not win.rename_btn.isEnabled()
+        win.other_cars_edit.setText("SP 8241, TTX 154209")
+        assert win.rename_btn.isEnabled()
+
+        # Rename photo 1 -> writes lossless RailARC XMP block
+        win.auto_advance_check.setChecked(True)
+        win.rename_current_image()
+
+        renamed1 = photos_dir / "DRGW-5371-Pueblo_CO-[7-Oct-2021]-000.jpg"
+        assert renamed1.exists()
+        xmp1 = read_railarc_xmp(renamed1)
+        assert xmp1 is not None
+        assert xmp1.reporting_mark == "DRGW"
+        assert xmp1.car_number == "5371"
+        assert xmp1.city == "Pueblo"
+        assert xmp1.state == "CO"
+        assert xmp1.country == "US"
+        assert xmp1.contributor_name == "Nathan Holmes"
+        assert xmp1.contributor_user_id == "1042"
+        assert xmp1.other_equipment == [
+            EquipmentEntry("SP", "8241"),
+            EquipmentEntry("TTX", "154209"),
+        ]
+        assert xmp1.notes == "Fresh out of Burnham Shops"
+
+        # Navigating back reloads Other Cars and Notes from embedded XMP and expands Notes
+        win.go_previous()
+        assert win.other_cars_edit.text() == "SP 8241, TTX 154209"
+        assert win.notes_toggle_btn.isChecked()
+        assert win.notes_edit.isVisibleTo(win)
+        assert win.notes_edit.toPlainText() == "Fresh out of Burnham Shops"
+        assert not win.rename_btn.isEnabled()
+
+        # Editing Other Cars and Notes on an already-named file enables "Update XMP"
+        win.other_cars_edit.setText("SP 8241")
+        win.notes_edit.setPlainText("Updated yard note")
+        assert win.rename_btn.text() == "Update XMP"
+        assert win.rename_btn.isEnabled()
+        win.auto_advance_check.setChecked(False)
+        win.rename_current_image()
+
+        xmp_updated = read_railarc_xmp(renamed1)
+        assert xmp_updated is not None
+        assert xmp_updated.other_equipment == [EquipmentEntry("SP", "8241")]
+        assert xmp_updated.notes == "Updated yard note"
+
+        # Undo XMP update restores previous XMP; second undo restores original unrenamed file
+        win.undo_last_rename()
+        assert win.other_cars_edit.text() == "SP 8241, TTX 154209"
+        assert win.notes_edit.toPlainText() == "Fresh out of Burnham Shops"
+        win.undo_last_rename()
+        assert p1.exists()
+        assert not renamed1.exists()
+        assert read_railarc_xmp(p1) is None
+    finally:
+        win.close()
+        clear_track_cache()
+
+
+def test_xmp_inspector_dialog_and_menu_shortcut(qapp, tmp_path: Path) -> None:
+    from datetime import date
+    from railarc_buddy.models import PhotoMetadata
+
+    jpg_plain = tmp_path / "plain.jpg"
+    jpg_tagged = tmp_path / "tagged.jpg"
+    _make_sample_jpeg(jpg_plain, "2021:10:07 09:00:00")
+    _make_sample_jpeg(jpg_tagged, "2021:10:07 09:05:00")
+
+    write_railarc_xmp(
+        jpg_tagged,
+        PhotoMetadata(
+            reporting_mark="DRGW",
+            car_number="5371",
+            city="Pueblo",
+            state="CO",
+            country="US",
+            photo_date=date(1987, 8, 1),
+            date_precision="month",
+            other_equipment=[EquipmentEntry("SP", "8241")],
+            notes="Morning light at Pueblo yard",
+            contributor_name="Nathan Holmes",
+            contributor_user_id="1042",
+        ),
+    )
+
+    # Menu action has Ctrl+I shortcut wired
+    win = MainWindow(initial_dir=tmp_path, config_path=tmp_path / "test.conf")
+    try:
+        assert win._inspect_xmp_action.shortcut().toString() == "Ctrl+I"
+    finally:
+        win.close()
+        clear_track_cache()
+
+    dlg = XmpInspectorDialog(image_path=jpg_plain)
+    try:
+        assert "No RailARC XMP" in dlg.railarc_xml_edit.toPlainText()
+        assert not dlg.copy_btn.isEnabled()
+
+        dlg.load_image(jpg_tagged)
+        assert dlg.copy_btn.isEnabled()
+        assert "DRGW" in dlg.railarc_xml_edit.toPlainText()
+        assert "Nathan Holmes" in dlg.railarc_xml_edit.toPlainText()
+        assert "8241" in dlg.railarc_xml_edit.toPlainText()
+        assert dlg._field_labels["primary"].text() == "DRGW 5371"
+        assert dlg._field_labels["other"].text() == "SP 8241"
+        assert dlg._field_labels["notes"].text() == "Morning light at Pueblo yard"
+        assert "1042" in dlg._field_labels["contributor"].text()
+    finally:
+        dlg.close()

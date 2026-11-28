@@ -53,6 +53,9 @@ class SettingsDialog(QDialog):
         gps_csv_path: str = "",
         gps_csv_camera_tz: str = DEFAULT_CAMERA_TZ,
         gps_csv_max_gap_minutes: int = DEFAULT_MAX_GAP_MINUTES,
+        xmp_enabled: bool = True,
+        contributor_name: str = "",
+        contributor_user_id: str = "",
         config_file: str = "",
         parent: QWidget | None = None,
     ) -> None:
@@ -154,6 +157,36 @@ class SettingsDialog(QDialog):
 
         root.addWidget(gps_group)
 
+        # --- RailARC XMP Metadata group ---
+        xmp_group = QGroupBox("RailARC XMP Metadata")
+        xmp_form = QFormLayout(xmp_group)
+
+        self.xmp_enabled_check = QCheckBox(
+            "Embed railarc.org XMP metadata block into JPEG on rename"
+        )
+        self.xmp_enabled_check.setChecked(xmp_enabled)
+        xmp_form.addRow("", self.xmp_enabled_check)
+
+        self.contributor_name_edit = QLineEdit(contributor_name)
+        self.contributor_name_edit.setPlaceholderText("e.g. Nathan Holmes")
+        self.contributor_name_edit.setClearButtonEnabled(True)
+        xmp_form.addRow("Contributor Name:", self.contributor_name_edit)
+
+        self.contributor_user_id_edit = QLineEdit(contributor_user_id)
+        self.contributor_user_id_edit.setPlaceholderText("e.g. 1042")
+        self.contributor_user_id_edit.setClearButtonEnabled(True)
+        xmp_form.addRow("Contributor User ID:", self.contributor_user_id_edit)
+
+        xmp_hint = QLabel(
+            "Losslessly embeds equipment, other cars, location, date, and contributor fields "
+            "into the JPEG APP1 XMP segment (no image re-compression)."
+        )
+        xmp_hint.setStyleSheet("color: #6b7280; font-size: 11px;")
+        xmp_hint.setWordWrap(True)
+        xmp_form.addRow("", xmp_hint)
+
+        root.addWidget(xmp_group)
+
         # --- Viewer & workflow group ---
         naming_group = QGroupBox("Viewer & Workflow")
         naming_form = QFormLayout(naming_group)
@@ -222,6 +255,9 @@ class SettingsDialog(QDialog):
             "gps_csv_path": self.gps_csv_path_edit.text().strip(),
             "gps_csv_camera_tz": self.gps_csv_tz_combo.currentText().strip() or DEFAULT_CAMERA_TZ,
             "gps_csv_max_gap_minutes": self.gps_csv_max_gap_spin.value(),
+            "xmp_enabled": self.xmp_enabled_check.isChecked(),
+            "contributor_name": self.contributor_name_edit.text().strip(),
+            "contributor_user_id": self.contributor_user_id_edit.text().strip(),
             "loupe_diameter": self.loupe_size_spin.value(),
             "auto_advance": self.auto_advance_check.isChecked(),
         }

@@ -5,15 +5,17 @@ from __future__ import annotations
 from datetime import date
 from pathlib import Path
 
-from railarc_buddy.models import PhotoMetadata
+from railarc_buddy.models import EquipmentEntry, PhotoMetadata
 from railarc_buddy.naming import (
     build_base_stem,
     format_date_token,
     format_location,
+    format_other_equipment,
     list_jpeg_files,
     normalize_reporting_mark,
     parse_existing_filename,
     parse_inexact_date,
+    parse_other_equipment,
     resolve_target_path,
 )
 
@@ -169,6 +171,21 @@ def test_normalize_reporting_mark_letters_only_max_four_upper() -> None:
     assert normalize_reporting_mark("union") == "UNIO"
     assert normalize_reporting_mark("up 123!") == "UP"
     assert normalize_reporting_mark("cSxT99") == "CSXT"
+
+
+def test_parse_and_format_other_equipment() -> None:
+    entries, invalid = parse_other_equipment("sp 8241, TTX-154209; SP 8241, bnsf 7001")
+    assert invalid == []
+    assert entries == [
+        EquipmentEntry("SP", "8241"),
+        EquipmentEntry("TTX", "154209"),
+        EquipmentEntry("BNSF", "7001"),
+    ]
+    assert format_other_equipment(entries) == "SP 8241, TTX 154209, BNSF 7001"
+
+    entries2, invalid2 = parse_other_equipment("UP 844, BADTOKEN, 12345")
+    assert entries2 == [EquipmentEntry("UP", "844")]
+    assert invalid2 == ["BADTOKEN", "12345"]
 
 
 def test_build_base_stem_sanitizes_invalid_chars() -> None:

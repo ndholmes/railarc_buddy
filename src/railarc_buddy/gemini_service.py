@@ -12,8 +12,8 @@ from pathlib import Path
 
 from PIL import Image, ImageOps
 
-from railarc_buddy.models import DetectionResult
-from railarc_buddy.naming import normalize_reporting_mark
+from railarc_buddy.models import DetectionResult, EquipmentEntry
+from railarc_buddy.naming import normalize_car_number, normalize_reporting_mark
 
 DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
 
@@ -42,17 +42,21 @@ Inspect this photograph of railroad equipment (locomotive, freight car, passenge
 Identify the PRIMARY subject vehicle's:
 1. reporting_mark: The railroad reporting mark or owner initials stenciled on the equipment (for example: BNSF, UP, NS, CSXT, TTX, GATX, CN, CP, AMTK, KCS, FURX). Use uppercase letters only, no spaces. If there are multiple vehicles in the background, focus only on the main foreground roster subject.
 2. car_number: The road number or car number associated with that reporting mark (digits only, e.g. "1234" or "704521", without spaces or punctuation).
-3. confidence: "high", "medium", or "low".
-4. notes: Brief 1-sentence note explaining what you read or any ambiguity (e.g., weathered stencil, partially obscured).
+3. other_equipment: Optional array of OTHER clearly readable railroad cars/locomotives visible in the same photo that are NOT the primary subject, each as {"reporting_mark": "string", "car_number": "string"}. Only include cars whose mark and number are both clearly legible; return [] if none.
+4. confidence: "high", "medium", or "low".
+5. notes: Brief 1-sentence note explaining what you read or any ambiguity (e.g., weathered stencil, partially obscured).
 
 Return ONLY valid JSON matching this schema:
 {
   "reporting_mark": "string",
   "car_number": "string",
+  "other_equipment": [
+    {"reporting_mark": "string", "car_number": "string"}
+  ],
   "confidence": "high" | "medium" | "low",
   "notes": "string"
 }
-If you cannot determine a field, return an empty string for it.
+If you cannot determine a field, return an empty string for it (or [] for other_equipment).
 """
 
 
@@ -93,7 +97,24 @@ def _parse_response_json(raw_text: str) -> DetectionResult:
     mark = normalize_reporting_mark(str(data.get("reporting_mark", "") or ""))
 
     num_raw = str(data.get("car_number", "") or "")
-    number = re.sub(r"[^0-9A-Za-z]", "", num_raw)
+    number = normalize_car_number(num_raw)
+
+    other_equipment: list[EquipmentEntry] = []
+    seen_other: set[EquipmentEntry] = set()
+    primary = EquipmentEntry(reporting_mark=mark, car_number=number) if (mark and number) else None
+    raw_other = data.get("other_equipment")
+    if isinstance(raw_other, list):
+        for item in raw_other:
+            if not isinstance(item, dict):
+                continue
+            om = normalize_reporting_mark(str(item.get("reporting_mark", "") or ""))
+            on = normalize_car_number(str(item.get("car_number", "") or ""))
+            if not om or not on:
+                continue
+            entry = EquipmentEntry(reporting_mark=om, car_number=on)
+            if entry != primary and entry not in seen_other:
+                seen_other.add(entry)
+                other_equipment.append(entry)
 
     confidence = str(data.get("confidence", "medium") or "medium").lower()
     if confidence not in {"high", "medium", "low"}:
@@ -105,6 +126,7 @@ def _parse_response_json(raw_text: str) -> DetectionResult:
         car_number=number,
         confidence=confidence,
         notes=notes,
+        other_equipment=other_equipment,
     )
 
 
