@@ -756,3 +756,64 @@ def test_xmp_inspector_dialog_and_menu_shortcut(qapp, tmp_path: Path) -> None:
         assert "1042" in dlg._field_labels["contributor"].text()
     finally:
         dlg.close()
+
+
+def test_thumbnail_strip_toggle_persistence_selection_and_render(qapp, tmp_path: Path) -> None:
+    photos_dir = tmp_path / "photos"
+    photos_dir.mkdir()
+    p1 = photos_dir / "IMG_001.jpg"
+    p2 = photos_dir / "IMG_002.jpg"
+    p3 = photos_dir / "IMG_003.jpg"
+    _make_sample_jpeg(p1, "2021:10:07 09:00:00")
+    _make_sample_jpeg(p2, "2021:10:07 09:05:00")
+    _make_sample_jpeg(p3, "2021:10:07 09:10:00")
+
+    conf_file = tmp_path / "railarc-buddy.conf"
+    win = MainWindow(initial_dir=photos_dir, config_path=conf_file)
+    try:
+        # Defaults to off
+        assert win._toggle_thumbnails_action.shortcut().toString() == "Ctrl+T"
+        assert not win._toggle_thumbnails_action.isChecked()
+        assert not win.thumbnail_strip.isVisibleTo(win)
+        assert win.thumbnail_strip.model.rowCount() == 3
+
+        # Turning on via menu action shows the strip and allows thumbnail scrubbing
+        win._toggle_thumbnails_action.setChecked(True)
+        assert win.thumbnail_strip.isVisibleTo(win)
+
+        # Render strip offscreen and wait briefly for background thumbnail decode
+        win.thumbnail_strip.resize(600, 118)
+        pixmap = QPixmap(win.thumbnail_strip.size())
+        win.thumbnail_strip.render(pixmap)
+        assert not pixmap.isNull()
+        win.thumbnail_strip.model._pool.waitForDone(3000)
+        qapp.processEvents()
+        win.thumbnail_strip.render(pixmap)
+
+        # Selecting thumbnail index 2 switches MainWindow to IMG_003.jpg
+        idx2 = win.thumbnail_strip.model.index(2, 0)
+        win.thumbnail_strip.view.setCurrentIndex(idx2)
+        assert win.filename_label.text() == "IMG_003.jpg"
+        assert win.counter_label.text() == "3 / 3"
+
+        # Renaming IMG_003 updates the thumbnail model's renamed badge in place
+        win.mark_edit.setText("UP")
+        win.number_edit.setText("844")
+        win.auto_advance_check.setChecked(False)
+        win.rename_current_image()
+        assert win.thumbnail_strip.model.is_renamed_at(2)
+
+        # Undo flips renamed badge back off
+        win.undo_last_rename()
+        assert not win.thumbnail_strip.model.is_renamed_at(2)
+    finally:
+        win.close()
+
+    # Re-opening with the same .conf restores thumbnail strip as ON
+    win2 = MainWindow(initial_dir=photos_dir, config_path=conf_file)
+    try:
+        assert win2._toggle_thumbnails_action.isChecked()
+        assert win2.thumbnail_strip.isVisibleTo(win2)
+    finally:
+        win2.close()
+        clear_track_cache()

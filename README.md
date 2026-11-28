@@ -74,6 +74,7 @@ RailARC Buddy stores its settings in an INI-format `.conf` file on all platforms
 | `Alt+Left` / `PgUp` | Previous photo |
 | `Alt+Right` / `PgDown` | Next photo |
 | `Ctrl+Z` | Undo last rename |
+| `Ctrl+T` | Toggle bottom thumbnail strip |
 | `Ctrl+I` | Inspect RailARC XMP metadata (current or any JPEG) |
 | `Ctrl+,` | Open Settings |
 | Mouse Wheel (over photo) | Adjust zoom level (`1.5x`–`12x`) |

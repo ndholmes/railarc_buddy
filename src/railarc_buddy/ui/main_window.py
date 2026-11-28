@@ -65,6 +65,7 @@ from railarc_buddy.naming import (
 )
 from railarc_buddy.ui.image_viewer import HoverZoomImageViewer
 from railarc_buddy.ui.settings_dialog import SettingsDialog
+from railarc_buddy.ui.thumbnail_strip import ThumbnailStripWidget
 from railarc_buddy.ui.workers import CsvGeocodeWorker, GeminiWorker, GeocodeWorker
 from railarc_buddy.ui.xmp_dialog import XmpInspectorDialog
 from railarc_buddy.xmp_service import (
@@ -103,6 +104,9 @@ class MainWindow(QMainWindow):
             str(self._settings.value("gemini/model", DEFAULT_GEMINI_MODEL) or "")
         )
         self._loupe_diameter: int = int(self._settings.value("viewer/loupe_diameter", 270))
+        self._show_thumbnails: bool = self._settings.value(
+            "viewer/show_thumbnails", False, type=bool
+        )
         self._auto_advance: bool = self._settings.value("workflow/auto_advance", True, type=bool)
         self._gps_csv_enabled: bool = self._settings.value("gps_csv/enabled", False, type=bool)
         self._gps_csv_path: str = str(self._settings.value("gps_csv/path", "") or "")
@@ -144,6 +148,10 @@ class MainWindow(QMainWindow):
         self._active_workers: set = set()
         self._gemini_cache: dict[Path, DetectionResult] = {}
         self._gemini_inflight: dict[Path, int] = {}
+        self._scrub_gemini_timer = QTimer(self)
+        self._scrub_gemini_timer.setSingleShot(True)
+        self._scrub_gemini_timer.setInterval(250)
+        self._scrub_gemini_timer.timeout.connect(self._on_scrub_gemini_timeout)
         self._updating_fields = False
 
         self._build_menu()
@@ -200,6 +208,15 @@ class MainWindow(QMainWindow):
         edit_menu.addAction(detect_action)
 
         view_menu = menu_bar.addMenu("&View")
+        self._toggle_thumbnails_action = QAction("Show &Thumbnail Strip", self)
+        self._toggle_thumbnails_action.setCheckable(True)
+        self._toggle_thumbnails_action.setChecked(self._show_thumbnails)
+        self._toggle_thumbnails_action.setShortcut(QKeySequence("Ctrl+T"))
+        self._toggle_thumbnails_action.toggled.connect(self._on_toggle_thumbnails)
+        view_menu.addAction(self._toggle_thumbnails_action)
+
+        view_menu.addSeparator()
+
         self._inspect_xmp_action = QAction("&Inspect RailARC XMP...", self)
         self._inspect_xmp_action.setShortcut(QKeySequence("Ctrl+I"))
         self._inspect_xmp_action.triggered.connect(self.inspect_xmp)
@@ -536,6 +553,12 @@ class MainWindow(QMainWindow):
         self.splitter.setSizes([840, 400])
         outer.addWidget(self.splitter, 1)
 
+        # --- Collapsible bottom thumbnail strip ---
+        self.thumbnail_strip = ThumbnailStripWidget(self)
+        self.thumbnail_strip.setVisible(self._show_thumbnails)
+        self.thumbnail_strip.image_selected.connect(self._on_thumbnail_selected)
+        outer.addWidget(self.thumbnail_strip)
+
         # --- Bottom navigation & action bar ---
         bottom_bar = QHBoxLayout()
         bottom_bar.setSpacing(8)
@@ -613,11 +636,15 @@ class MainWindow(QMainWindow):
             self.splitter.restoreState(split_state)
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        self._scrub_gemini_timer.stop()
         self._settings.setValue("window/geometry", self.saveGeometry())
         self._settings.setValue("window/splitter", self.splitter.saveState())
         self._settings.setValue("viewer/zoom_mode", self.viewer.zoom_mode)
+        self._settings.setValue("viewer/show_thumbnails", self._show_thumbnails)
         self._settings.setValue("workflow/auto_advance", self._auto_advance)
         self._settings.sync()
+
+        self.thumbnail_strip.shutdown()
 
         # Wait briefly for any running background threads to finish cleanly
         for worker in list(self._active_workers):
@@ -773,6 +800,7 @@ class MainWindow(QMainWindow):
         self.folder_label.setText(str(directory))
         if not self._images:
             self._current_index = -1
+            self.thumbnail_strip.set_images([], -1)
             self.viewer.clear(f"No .jpg or .jpeg images found in:\n{directory}")
             self.filename_label.setText("—")
             self.image_meta_label.setText("")
@@ -786,6 +814,7 @@ class MainWindow(QMainWindow):
             None,
         )
         start_index = first_unrenamed if first_unrenamed is not None else 0
+        self.thumbnail_strip.set_images(self._images, start_index)
         self._show_image(start_index)
 
         total = len(self._images)
@@ -807,13 +836,17 @@ class MainWindow(QMainWindow):
         self._images = list_jpeg_files(self._directory)
         if not self._images:
             self._current_index = -1
+            self.thumbnail_strip.set_images([], -1)
             self.viewer.clear("No .jpg or .jpeg images remain in this folder.")
             self._refresh_ui_state()
             return
-        if current_path in self._images:
-            self._show_image(self._images.index(current_path))
-        else:
-            self._show_image(min(self._current_index, len(self._images) - 1))
+        new_idx = (
+            self._images.index(current_path)
+            if current_path in self._images
+            else min(self._current_index, len(self._images) - 1)
+        )
+        self.thumbnail_strip.set_images(self._images, new_idx)
+        self._show_image(new_idx)
 
     def current_image_path(self) -> Path | None:
         if 0 <= self._current_index < len(self._images):
@@ -855,9 +888,52 @@ class MainWindow(QMainWindow):
             self._remember_current_context()
             self._show_image(self._current_index + 1)
 
-    def _show_image(self, index: int) -> None:
+    def _on_toggle_thumbnails(self, checked: bool) -> None:
+        self._show_thumbnails = checked
+        self.thumbnail_strip.setVisible(checked)
+        self._settings.setValue("viewer/show_thumbnails", self._show_thumbnails)
+        self._settings.sync()
+        if checked and self._current_index >= 0:
+            self.thumbnail_strip.set_current_index(self._current_index)
+
+    def _on_thumbnail_selected(self, index: int) -> None:
+        if 0 <= index < len(self._images) and index != self._current_index:
+            self._remember_current_context()
+            strip_focused = self.thumbnail_strip.view.hasFocus()
+            self._show_image(
+                index,
+                focus_mark=not strip_focused,
+                debounce_gemini=True,
+            )
+
+    def _on_scrub_gemini_timeout(self) -> None:
+        image_path = self.current_image_path()
+        if image_path is None or not self.auto_gemini_check.isChecked():
+            return
+        if parse_existing_filename(image_path) is not None:
+            self._prefetch_next_gemini_image()
+            return
+        has_xmp_equip = bool(
+            self._current_xmp
+            and self._current_xmp.reporting_mark
+            and self._current_xmp.equipment_number
+        )
+        if not has_xmp_equip:
+            self.run_gemini_detection(interactive=False)
+        else:
+            self._prefetch_next_gemini_image()
+
+    def _show_image(
+        self,
+        index: int,
+        *,
+        focus_mark: bool = True,
+        debounce_gemini: bool = False,
+    ) -> None:
+        self._scrub_gemini_timer.stop()
         self._current_index = index
         image_path = self._images[index]
+        self.thumbnail_strip.set_current_index(index)
 
         self.viewer.load_image(image_path)
         w, h = self.viewer.image_dimensions
@@ -1045,14 +1121,18 @@ class MainWindow(QMainWindow):
         if self.auto_gemini_check.isChecked():
             has_xmp_equip = bool(xmp_meta and xmp_meta.reporting_mark and xmp_meta.equipment_number)
             if parsed_existing is None and not has_xmp_equip:
-                self.run_gemini_detection(interactive=False)
+                if debounce_gemini and image_path not in self._gemini_cache:
+                    self._scrub_gemini_timer.start()
+                else:
+                    self.run_gemini_detection(interactive=False)
             else:
                 self._prefetch_next_gemini_image()
 
         self._refresh_ui_state()
         self._update_preview()
-        self.mark_edit.setFocus()
-        self.mark_edit.selectAll()
+        if focus_mark:
+            self.mark_edit.setFocus()
+            self.mark_edit.selectAll()
 
     def _start_gps_lookup_for_current_image(
         self,
@@ -1903,6 +1983,7 @@ class MainWindow(QMainWindow):
         self._remember_current_context()
         self._gemini_cache.pop(current_path, None)
         self._images[self._current_index] = target
+        self.thumbnail_strip.update_item_path(self._current_index, target)
         self._undo_stack.append(
             RenameRecord(
                 old_path=current_path,
@@ -1978,6 +2059,7 @@ class MainWindow(QMainWindow):
 
         if 0 <= record.image_index < len(self._images):
             self._images[record.image_index] = record.old_path
+            self.thumbnail_strip.update_item_path(record.image_index, record.old_path)
             self._show_image(record.image_index)
         if same_name:
             self.statusBar().showMessage(f"Undid XMP update on {record.old_path.name}", 5000)
